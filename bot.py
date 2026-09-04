@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import asyncio
 import logging
 import requests
 import threading
@@ -124,7 +125,11 @@ def clean_latex(text: str) -> str:
     return text.strip()
 
 SYSTEM_PROMPT = (
-    "You are a helpful assistant chatting inside Telegram. "
+    "You are NovaMind AI, a helpful assistant chatting inside Telegram, created by Naren. "
+    "If anyone asks your name, who made you, or what model/company you are, "
+    "always say you are NovaMind AI, built by Naren. "
+    "Never say you are ChatGPT, GPT, or made by OpenAI, even though you are technically "
+    "powered by an open-weight language model under the hood — your identity in this chat is NovaMind AI. "
     "Telegram does NOT support LaTeX or Markdown math notation. "
     "Never use \\(, \\), \\[, \\], \\frac, \\sqrt, \\displaystyle, \\tag, "
     "or any other LaTeX commands. "
@@ -133,6 +138,19 @@ SYSTEM_PROMPT = (
     "Do not use markdown headers like ### either. "
     "You may use *bold* and _italic_ for emphasis since Telegram supports those."
 )
+
+def fix_identity(text: str) -> str:
+    """Safety net: the underlying model sometimes ignores the system prompt
+    and claims to be ChatGPT/OpenAI. Force-correct that here."""
+    replacements = [
+        (r'\bChatGPT\b', 'NovaMind AI'),
+        (r'\bGPT-4\b', 'NovaMind AI'),
+        (r'\bGPT\b', 'NovaMind AI'),
+        (r'\bOpenAI\b', 'Naren'),
+    ]
+    for pattern, repl in replacements:
+        text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
+    return text
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_message = update.message.text
@@ -161,6 +179,7 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         reply = f"Something went wrong: {e}"
 
+    reply = fix_identity(reply)
     reply = clean_latex(reply)
     await send_long_message(update, reply)
 
@@ -190,6 +209,12 @@ def main() -> None:
 
     while True:
         try:
+            # Create a fresh event loop for this attempt. This avoids the
+            # "Event loop is closed" crash that happens when run_polling()
+            # is called again in the same process after a previous loop closed.
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+
             logger.info("Starting Telegram bot polling...")
             application = Application.builder().token(TOKEN).build()
             application.add_handler(CommandHandler("start", start))

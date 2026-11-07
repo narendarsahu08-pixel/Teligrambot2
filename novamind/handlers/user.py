@@ -1,0 +1,273 @@
+"""Handlers for normal users: /start, /help, /reset, /model, /image, /imagine and AI chat."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import Any, List
+
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
+
+from novamind.ai.groq import MODELS, SYSTEM_PROMPT, ask_groq, fetch_image
+from novamind.ai.text import IDENTITY_Q, clean_latex, fix_identity, split_message
+from novamind.db.client import DatabaseError
+from novamind.handlers import AppContext, get_ctx
+
+logger = logging.getLogger(__name__)
+
+HELP_TEXT = (
+    "NovaMind AI - commands:\n\n"
+    "/image <description> - generate an image\n"
+    "/reset - clear my memory of this chat\n"
+    "/model - see or change the AI model\n"
+    "/help - show this message\n\n"
+    "Just send any message to chat with me. "
+    "In groups, mention me or reply to my message."
+)
+
+
+# --------------------------------------------------------------------------- helpers
+async def send_long_message(message: Any, text: str) -> None:
+    """Send text in chunks (Telegram's limit is 4096 chars); fall back to plain text if the
+    Markdown is malformed."""
+    for chunk in split_message(text):
+        try:
+            await message.reply_text(chunk, parse_mode="Markdown")
+        except Exception:
+            await message.reply_text(chunk)
+
+
+async def keep_typing(chat: Any, action: str, stop: asyncio.Event) -> None:
+    """Keep the 'typing...' indicator alive while we wait for the API."""
+    while not stop.is_set():
+        try:
+            await chat.send_action(action)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=4)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _persist_exchange(ctx: AppContext, chat_id: int, user_id: int, text: str, reply: str) -> None:
+    try:
+        await ctx.repo.persist_exchange(chat_id, user_id, text, reply)
+    except DatabaseError as exc:
+        logger.warning("Could not save the conversation (%s); it stays in memory only.", type(exc).__name__)
+
+
+async def _bump(ctx: AppContext, counter: str) -> None:
+    try:
+        await ctx.repo.incr_counter(counter)
+    except DatabaseError as exc:
+        logger.warning("Could not update counter '%s' (%s)", counter, type(exc).__name__)
+
+
+async def _touch(ctx: AppContext, user_id: int) -> None:
+    try:
+        await ctx.repo.touch_user(user_id)
+    except DatabaseError as exc:
+        logger.warning("Could not record user (%s)", type(exc).__name__)
+
+
+async def _history(ctx: AppContext, chat_id: int) -> List[dict]:
+    try:
+        return await ctx.repo.get_history(chat_id)
+    except DatabaseError as exc:
+        logger.warning("History unavailable (%s); continuing without stored context.", type(exc).__name__)
+        return []
+
+
+async def _model_for(ctx: AppContext, chat_id: int) -> str:
+    try:
+        chosen = await ctx.repo.get_model(chat_id)
+    except DatabaseError as exc:
+        logger.warning("Model setting unavailable (%s); using the default.", type(exc).__name__)
+        chosen = None
+    return chosen or ctx.config.groq_model
+
+
+# --------------------------------------------------------------------------- commands
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx = get_ctx(context)
+    msg = update.effective_message
+    user = update.effective_user
+    if msg is None or user is None:
+        return
+    ctx.spawn(_touch(ctx, user.id), "touch-user")
+    name = user.first_name or "there"
+    await msg.reply_text(f"Hello {name}! I am NovaMind AI. Ask me anything.\n\n" + HELP_TEXT)
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if msg is not None:
+        await msg.reply_text(HELP_TEXT)
+
+
+async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx = get_ctx(context)
+    msg = update.effective_message
+    chat = update.effective_chat
+    if msg is None or chat is None:
+        return
+    try:
+        await ctx.repo.clear_history(chat.id)
+    except DatabaseError as exc:
+        logger.warning("Reset could not delete stored history (%s)", type(exc).__name__)
+        await msg.reply_text(
+            "I cleared my short-term memory, but couldn't delete the saved copy right now. "
+            "Please try /reset again in a minute."
+        )
+        return
+    await msg.reply_text("Memory cleared. Fresh start!")
+
+
+async def model_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx = get_ctx(context)
+    msg = update.effective_message
+    chat = update.effective_chat
+    if msg is None or chat is None:
+        return
+    current = await _model_for(ctx, chat.id)
+    if not context.args:
+        lines = ["Available models:"]
+        lines += [f"/model {key} - {value}" for key, value in MODELS.items()]
+        lines.append(f"\nCurrent: {current}")
+        await msg.reply_text("\n".join(lines))
+        return
+    key = context.args[0].lower()
+    if key not in MODELS:
+        await msg.reply_text("Unknown model. Send /model to see the list.")
+        return
+    try:
+        await ctx.repo.set_model(chat.id, MODELS[key])
+    except DatabaseError as exc:
+        logger.warning("Could not save the model choice (%s)", type(exc).__name__)
+        await msg.reply_text(
+            f"Model changed to {MODELS[key]} for now, but I couldn't save the choice permanently."
+        )
+        return
+    await msg.reply_text(f"Model changed to {MODELS[key]}")
+
+
+# --------------------------------------------------------------------------- chat
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx = get_ctx(context)
+    config = ctx.config
+    msg = update.message
+    if not msg or not msg.text:
+        return
+    text = msg.text
+
+    # In groups: only answer when mentioned or when someone replies to the bot.
+    if msg.chat.type in ("group", "supergroup"):
+        bot_username = context.bot.username
+        mentioned = bool(bot_username) and f"@{bot_username}".lower() in text.lower()
+        replied = bool(
+            msg.reply_to_message
+            and msg.reply_to_message.from_user
+            and msg.reply_to_message.from_user.id == context.bot.id
+        )
+        if not (mentioned or replied):
+            return
+        if bot_username:
+            text = re.sub(re.escape(f"@{bot_username}"), "", text, flags=re.IGNORECASE)
+        text = text.strip()
+        if not text:
+            return
+
+    text = text[: config.max_input_chars]
+    user = update.effective_user
+    chat_obj = update.effective_chat
+    if user is None or chat_obj is None:
+        return
+    user_id, chat_id = user.id, chat_obj.id
+
+    if ctx.too_fast(user_id, "chat", config.chat_cooldown):
+        await msg.reply_text("Thoda slow, ek ek karke bhejo.")
+        return
+
+    history = await _history(ctx, chat_id)
+    model = await _model_for(ctx, chat_id)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+    messages.append({"role": "user", "content": text})
+
+    stop = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.TYPING, stop))
+    try:
+        reply, error = await asyncio.to_thread(ask_groq, config.groq_api_key, model, messages)
+    finally:
+        stop.set()
+        await typing_task
+
+    if error or reply is None:
+        ctx.spawn(_bump(ctx, "errors"), "count-error")
+        await msg.reply_text(error or "Something went wrong. Please try again.")
+        return
+
+    # Remember the exchange: RAM now, database in the background (never delays the reply).
+    ctx.repo.remember_exchange(chat_id, text, reply)
+    ctx.spawn(_persist_exchange(ctx, chat_id, user_id, text, reply), "persist-exchange")
+
+    if IDENTITY_Q.search(text):
+        reply = fix_identity(reply)
+    await send_long_message(msg, clean_latex(reply))
+
+
+async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ctx = get_ctx(context)
+    config = ctx.config
+    msg = update.effective_message
+    user = update.effective_user
+    if msg is None or user is None:
+        return
+
+    prompt = " ".join(context.args or []).strip()
+    if not prompt:
+        await msg.reply_text("Please provide a description. Example: /image a cat riding a bicycle")
+        return
+    prompt = prompt[:500]
+
+    if ctx.too_fast(user.id, "image", config.image_cooldown):
+        await msg.reply_text("Ek image ke baad thoda ruko, phir dobara try karo.")
+        return
+
+    status = await msg.reply_text("Generating image, please wait...")
+    stop = asyncio.Event()
+    action_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.UPLOAD_PHOTO, stop))
+    try:
+        image_bytes, error = await asyncio.to_thread(fetch_image, prompt)
+    finally:
+        stop.set()
+        await action_task
+
+    if error or not image_bytes:
+        logger.warning("Image generation failed: %s", error)
+        ctx.spawn(_bump(ctx, "errors"), "count-error")
+        await status.edit_text("Sorry, image generation failed. Try again in a minute.")
+        return
+
+    try:
+        await msg.reply_photo(photo=image_bytes, caption=prompt[:1000])
+    except Exception as exc:
+        logger.warning("Sending the image failed: %s", type(exc).__name__)
+        await status.edit_text("I generated the image but couldn't send it. Please try again.")
+        return
+    ctx.spawn(_bump(ctx, "images"), "count-image")
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+
+def register_user_handlers(application: Any) -> None:
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_cmd))
+    application.add_handler(CommandHandler("reset", reset_cmd))
+    application.add_handler(CommandHandler("model", model_cmd))
+    application.add_handler(CommandHandler(["image", "imagine"], generate_image))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))

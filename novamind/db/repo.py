@@ -1,0 +1,255 @@
+"""User/chat-scoped data access with RAM caching.
+
+Isolation: every query is keyed by ``chat_id`` (a private chat's id equals the user's id) or
+``user_id`` and uses bound parameters. Handlers never write SQL; they only call this class.
+
+Caching: recent history and model choices are kept in small LRU caches so normal chatting does
+not need a database round trip. The database is the source of truth after a restart.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional
+
+from novamind.db.client import Database, DatabaseError
+from novamind.db.migrations import migrate
+
+logger = logging.getLogger(__name__)
+
+COUNTER_NAMES = ("messages", "images", "errors")
+
+_UPSERT_USER = (
+    "INSERT INTO users(user_id, first_seen, last_seen, message_count) VALUES(?, ?, ?, ?) "
+    "ON CONFLICT(user_id) DO UPDATE SET last_seen = excluded.last_seen, "
+    "message_count = users.message_count + excluded.message_count"
+)
+_INSERT_MESSAGE = (
+    "INSERT INTO messages(chat_id, role, content, created_at) VALUES(?, ?, ?, ?)"
+)
+# Keep only the newest N messages of a chat.
+_PRUNE = (
+    "DELETE FROM messages WHERE chat_id = ? AND id <= "
+    "(SELECT id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?)"
+)
+_INCR_COUNTER = (
+    "INSERT INTO counters(name, value) VALUES(?, ?) "
+    "ON CONFLICT(name) DO UPDATE SET value = counters.value + excluded.value"
+)
+_SET_MODEL = (
+    "INSERT INTO chat_settings(chat_id, model, updated_at) VALUES(?, ?, ?) "
+    "ON CONFLICT(chat_id) DO UPDATE SET model = excluded.model, updated_at = excluded.updated_at"
+)
+_SET_META = (
+    "INSERT INTO meta(key, value) VALUES(?, ?) "
+    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+)
+_TABLE_COUNTS = (
+    "SELECT 'users' AS name, COUNT(*) AS n FROM users "
+    "UNION ALL SELECT 'chat_settings', COUNT(*) FROM chat_settings "
+    "UNION ALL SELECT 'messages', COUNT(*) FROM messages "
+    "UNION ALL SELECT 'counters', COUNT(*) FROM counters"
+)
+
+
+class _LRU:
+    def __init__(self, maxsize: int):
+        self._data: "OrderedDict[Any, Any]" = OrderedDict()
+        self._max = max(1, maxsize)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self._data:
+            self._data.move_to_end(key)
+            return self._data[key]
+        return default
+
+    def __contains__(self, key: Any) -> bool:
+        return key in self._data
+
+    def set(self, key: Any, value: Any) -> None:
+        self._data[key] = value
+        self._data.move_to_end(key)
+        while len(self._data) > self._max:
+            self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+class Repository:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        history_limit: int = 12,
+        max_cached_chats: int = 500,
+        clock=time.time,
+    ):
+        self._db = db
+        self._limit = max(2, history_limit)
+        self._clock = clock
+        self._history = _LRU(max_cached_chats)
+        self._models = _LRU(max_cached_chats)
+        self._ready = False
+        self._ready_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ lifecycle
+    async def ensure_ready(self) -> None:
+        """Run migrations once. Retried automatically on the next call if it failed."""
+        if self._ready:
+            return
+        async with self._ready_lock:
+            if self._ready:
+                return
+            await migrate(self._db)
+            self._ready = True
+
+    @property
+    def cached_chats(self) -> int:
+        return len(self._history)
+
+    def clear_caches(self) -> None:
+        self._history.clear()
+        self._models.clear()
+
+    # ------------------------------------------------------------------ users
+    async def touch_user(self, user_id: int) -> None:
+        await self.ensure_ready()
+        now = int(self._clock())
+        await self._db.execute(_UPSERT_USER, (user_id, now, now, 0))
+
+    async def count_users(self) -> int:
+        await self.ensure_ready()
+        row = await self._db.fetchone("SELECT COUNT(*) AS n FROM users")
+        return int(row["n"]) if row else 0
+
+    # ------------------------------------------------------------------ history
+    async def get_history(self, chat_id: int) -> List[Dict[str, str]]:
+        cached = self._history.get(chat_id)
+        if cached is not None:
+            return [dict(m) for m in cached]
+        await self.ensure_ready()
+        rows = await self._db.fetchall(
+            "SELECT role, content FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, self._limit),
+        )
+        history = [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+        existing = self._history.get(chat_id)
+        if existing is not None:  # filled meanwhile by another coroutine
+            return [dict(m) for m in existing]
+        self._history.set(chat_id, history)
+        return [dict(m) for m in history]
+
+    def remember_exchange(self, chat_id: int, user_text: str, reply: str) -> None:
+        """Update the RAM cache immediately (no I/O)."""
+        history = self._history.get(chat_id)
+        if history is None:
+            history = []
+        history.append({"role": "user", "content": user_text})
+        history.append({"role": "assistant", "content": reply})
+        del history[: -self._limit]
+        self._history.set(chat_id, history)
+
+    async def persist_exchange(
+        self, chat_id: int, user_id: int, user_text: str, reply: str
+    ) -> None:
+        """Save one question/answer pair, prune old rows and bump counters in ONE transaction."""
+        await self.ensure_ready()
+        now = int(self._clock())
+        await self._db.batch(
+            [
+                (_UPSERT_USER, (user_id, now, now, 1)),
+                (_INSERT_MESSAGE, (chat_id, "user", user_text, now)),
+                (_INSERT_MESSAGE, (chat_id, "assistant", reply, now)),
+                (_PRUNE, (chat_id, chat_id, self._limit)),
+                (_INCR_COUNTER, ("messages", 1)),
+            ]
+        )
+
+    async def clear_history(self, chat_id: int) -> None:
+        """Forget a chat. The cache is cleared even if the database delete fails (then raises)."""
+        self._history.set(chat_id, [])
+        await self.ensure_ready()
+        await self._db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+
+    # ------------------------------------------------------------------ settings
+    async def get_model(self, chat_id: int) -> Optional[str]:
+        if chat_id in self._models:
+            return self._models.get(chat_id)
+        await self.ensure_ready()
+        row = await self._db.fetchone(
+            "SELECT model FROM chat_settings WHERE chat_id = ?", (chat_id,)
+        )
+        model = row["model"] if row else None
+        self._models.set(chat_id, model)
+        return model
+
+    async def set_model(self, chat_id: int, model: str) -> None:
+        self._models.set(chat_id, model)
+        await self.ensure_ready()
+        await self._db.execute(_SET_MODEL, (chat_id, model, int(self._clock())))
+
+    # ------------------------------------------------------------------ counters / meta
+    async def incr_counter(self, name: str, amount: int = 1) -> None:
+        if name not in COUNTER_NAMES:
+            raise ValueError(f"Unknown counter: {name}")
+        await self.ensure_ready()
+        await self._db.execute(_INCR_COUNTER, (name, amount))
+
+    async def get_counters(self) -> Dict[str, int]:
+        await self.ensure_ready()
+        rows = await self._db.fetchall("SELECT name, value FROM counters")
+        counters = {name: 0 for name in COUNTER_NAMES}
+        for row in rows:
+            counters[row["name"]] = int(row["value"])
+        return counters
+
+    async def get_meta(self, key: str) -> Optional[str]:
+        await self.ensure_ready()
+        row = await self._db.fetchone("SELECT value FROM meta WHERE key = ?", (key,))
+        return row["value"] if row else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self.ensure_ready()
+        await self._db.execute(_SET_META, (key, value))
+
+    # ------------------------------------------------------------------ maintenance
+    async def cleanup_old_messages(self, retention_days: int) -> int:
+        """Delete messages older than the retention period. 0 days disables cleanup."""
+        if retention_days <= 0:
+            return 0
+        await self.ensure_ready()
+        cutoff = int(self._clock()) - retention_days * 86400
+        result = await self._db.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+        if result.rows_affected:
+            self._history.clear()  # cached copies may include deleted rows
+        return result.rows_affected
+
+    async def table_counts(self) -> Dict[str, int]:
+        await self.ensure_ready()
+        rows = await self._db.fetchall(_TABLE_COUNTS)
+        return {r["name"]: int(r["n"]) for r in rows}
+
+
+async def cleanup_loop(
+    repo: Repository, retention_days: int, interval_seconds: float = 6 * 3600
+) -> None:
+    """Background task: periodically remove expired conversation data."""
+    if retention_days <= 0:
+        logger.info("Message retention cleanup is disabled (RETENTION_DAYS=0).")
+        return
+    while True:
+        try:
+            removed = await repo.cleanup_old_messages(retention_days)
+            if removed:
+                logger.info("Cleanup removed %d expired message(s).", removed)
+        except asyncio.CancelledError:
+            raise
+        except DatabaseError as exc:
+            logger.warning("Cleanup skipped: %s", type(exc).__name__)
+        await asyncio.sleep(interval_seconds)

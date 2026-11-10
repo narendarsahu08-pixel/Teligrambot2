@@ -81,6 +81,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"Users: {users}",
             f"Messages: {counters['messages']}",
             f"Images: {counters['images']}",
+            f"Web searches: {counters['searches']}",
             f"Errors: {counters['errors']}",
         ]
     except DatabaseError as exc:
@@ -118,6 +119,18 @@ async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     interval = config.backup_interval_hours
     lines.append("Auto backup: " + (f"every {interval:g}h" if interval > 0 else "disabled"))
     lines.append(f"Groq key: {'configured' if config.groq_api_key else 'MISSING'}")
+    search = ctx.search
+    if search is not None and search.enabled:
+        used = await search.credits_used()
+        budget = config.search_monthly_budget
+        lines.append(
+            "Web search: on (Tavily), credits this month "
+            + (f"{used}/{budget}" if budget > 0 else f"{used} (no local cap)")
+        )
+        if search.last_error:
+            lines.append(f"Last search problem: {redact(search.last_error)}")
+    else:
+        lines.append("Web search: off (set TAVILY_API_KEY to enable)")
     lines.append(f"Default model: {config.groq_model}")
     await msg.reply_text("\n".join(lines))
 

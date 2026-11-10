@@ -18,6 +18,7 @@ class AppContext:
         self.config = config
         self.db: Any = None
         self.repo: Any = None
+        self.search: Any = None  # SearchService, or None when web search is off
         self.started = time.time()
         self.last_used: Dict[Any, float] = {}
         self.tasks: Set["asyncio.Task[Any]"] = set()
@@ -46,7 +47,10 @@ class AppContext:
         if len(self.last_used) > 5000:
             self.last_used.clear()
         slot = (user_id, key)
-        if now - self.last_used.get(slot, 0.0) < seconds:
+        last = self.last_used.get(slot)
+        # "Never used before" must be explicit: defaulting to 0 would wrongly block a first
+        # message whenever the monotonic clock reads less than the cooldown (fresh container).
+        if last is not None and now - last < seconds:
             return True
         self.last_used[slot] = now
         return False

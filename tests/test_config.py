@@ -78,5 +78,33 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(set(cfg.secrets()), {"tok", "key", "abc12345"})
 
 
+class SearchConfigTests(unittest.TestCase):
+    def test_search_is_off_without_a_key(self):
+        cfg = load_config(BASE)
+        self.assertFalse(cfg.search_active)
+        self.assertTrue(any("TAVILY_API_KEY" in w for w in cfg.warnings))
+
+    def test_search_on_with_key_and_defaults(self):
+        cfg = load_config({**BASE, "TAVILY_API_KEY": "tvly-abcdefgh12345"})
+        self.assertTrue(cfg.search_active)
+        self.assertEqual((cfg.search_max_results, cfg.search_monthly_budget, cfg.search_user_daily_limit), (5, 900, 20))
+        self.assertEqual(cfg.search_router_model, "openai/gpt-oss-20b")
+        self.assertIn("tvly-abcdefgh12345", cfg.secrets())
+
+    def test_search_can_be_switched_off(self):
+        for value in ("false", "0", "no", "OFF"):
+            cfg = load_config({**BASE, "TAVILY_API_KEY": "tvly-abcdefgh12345", "SEARCH_ENABLED": value})
+            self.assertFalse(cfg.search_active, value)
+
+    def test_search_numbers_validated_and_capped(self):
+        cfg = load_config({**BASE, "SEARCH_MAX_RESULTS": "50", "SEARCH_MONTHLY_BUDGET": "x", "SEARCH_USER_DAILY_LIMIT": "3"})
+        self.assertEqual((cfg.search_max_results, cfg.search_monthly_budget, cfg.search_user_daily_limit), (10, 900, 3))
+
+    def test_bad_flag_value_warns(self):
+        cfg = load_config({**BASE, "SEARCH_ENABLED": "maybe"})
+        self.assertTrue(cfg.search_enabled)
+        self.assertTrue(any("SEARCH_ENABLED" in w for w in cfg.warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,9 @@ from novamind.config import Config
 from novamind.db.backup import export_backup
 from novamind.db.client import TransientDatabaseError
 from novamind.db.repo import Repository
-from tests.helpers import FlakyBackend, make_db
+from novamind.search.service import ANSWER, FAILED, NONE, SearchOutcome, SearchService
+from novamind.search.tavily import SearchResult
+from tests.helpers import FakeClock, FlakyBackend, make_db
 
 ADMIN = 4242
 BOT_ID = 999
@@ -294,6 +296,187 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ek image", second.texts[0])
 
 
+
+class FakeSearchService:
+    """Scripted stand-in for SearchService (handler tests only)."""
+
+    def __init__(self, outcome, enabled=True):
+        self.outcome = outcome
+        self.enabled = enabled
+        self.calls = []
+
+    async def handle(self, text, history, **kwargs):
+        self.calls.append((text, list(history), kwargs))
+        return self.outcome
+
+
+def answer_outcome(text="India are 250/4 [1]. Built by OpenAI? No."):
+    return SearchOutcome(
+        ANSWER, text=text, query="q", searched=True,
+        sources_html='<b>Sources</b>:\n1. <a href="https://espn.com/m">Live</a> (espn.com)',
+        sources_plain="Sources:\n1. Live (espn.com)\n   https://espn.com/m",
+    )
+
+
+class HtmlRejectingMessage(FakeMessage):
+    async def reply_text(self, text, **kw):
+        if kw.get("parse_mode") == "HTML":
+            raise RuntimeError("can't parse entities")
+        return await super().reply_text(text, **kw)
+
+
+@unittest.skipUnless(HAVE_TELEGRAM, "python-telegram-bot not installed")
+class SearchChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_answer_is_sent_with_clickable_sources_and_remembered(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome())
+        msg = FakeMessage("india vs australia score today")
+        with mock.patch.object(user_handlers, "ask_groq") as ask:
+            await user_handlers.chat(make_update(msg), make_context(ctx))
+            await settle(ctx)
+        ask.assert_not_called()  # the search answer replaces the plain chat call
+        self.assertEqual(msg.texts[0], "India are 250/4 [1]. Built by OpenAI? No.")  # no identity rewriting
+        sources_text, sources_kw = msg.replies[1]
+        self.assertIn('href="https://espn.com/m"', sources_text)
+        self.assertEqual(sources_kw["parse_mode"], "HTML")
+        history = await ctx.repo.get_history(1)
+        self.assertEqual([m["role"] for m in history], ["user", "assistant"])
+        self.assertNotIn("Sources", history[1]["content"])  # links are not stored as conversation
+        self.assertEqual(ctx.search.calls[0][2]["force"], False)
+
+    async def test_failed_search_is_reported_and_never_answered_from_memory(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(SearchOutcome(FAILED, text="I couldn't search the web: busy. I won't guess current information."))
+        msg = FakeMessage("latest news")
+        with mock.patch.object(user_handlers, "ask_groq") as ask:
+            await user_handlers.chat(make_update(msg), make_context(ctx))
+            await settle(ctx)
+        ask.assert_not_called()
+        self.assertEqual(len(msg.replies), 1)
+        self.assertIn("I won't guess", msg.texts[0])
+        self.assertEqual(await ctx.repo.get_history(1), [])
+        self.assertEqual((await ctx.repo.get_counters())["errors"], 1)
+
+    async def test_failed_answer_still_shows_the_sources_found(self):
+        ctx = make_ctx()
+        outcome = answer_outcome("I found web sources but couldn't write the answer.")
+        outcome.kind = FAILED
+        ctx.search = FakeSearchService(outcome)
+        msg = FakeMessage("latest news")
+        await user_handlers.chat(make_update(msg), make_context(ctx))
+        self.assertEqual(len(msg.replies), 2)
+        self.assertIn("Sources", msg.texts[1])
+
+    async def test_non_search_messages_continue_as_normal_chat(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(SearchOutcome(NONE))
+        msg = FakeMessage("write a haiku")
+        with mock.patch.object(user_handlers, "ask_groq", return_value=("an answer", None)) as ask:
+            await user_handlers.chat(make_update(msg), make_context(ctx))
+        ask.assert_called_once()
+        self.assertEqual(msg.texts, ["an answer"])
+        self.assertEqual(len(ctx.search.calls), 1)
+
+    async def test_disabled_search_service_is_never_called(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome(), enabled=False)
+        with mock.patch.object(user_handlers, "ask_groq", return_value=("plain", None)):
+            msg = FakeMessage("latest news")
+            await user_handlers.chat(make_update(msg), make_context(ctx))
+        self.assertEqual(ctx.search.calls, [])
+        self.assertEqual(msg.texts, ["plain"])
+
+    async def test_sources_fall_back_to_plain_text_if_html_is_rejected(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome())
+        msg = HtmlRejectingMessage("score")
+        await user_handlers.chat(make_update(msg), make_context(ctx))
+        self.assertEqual(len(msg.replies), 2)
+        self.assertIn("https://espn.com/m", msg.texts[1])  # URL still present, clickable in Telegram
+
+    async def test_link_previews_are_disabled_for_sources(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome())
+        msg = FakeMessage("score")
+        await user_handlers.chat(make_update(msg), make_context(ctx))
+        kw = msg.replies[1][1]
+        self.assertTrue("link_preview_options" in kw or kw.get("disable_web_page_preview") is True)
+
+    async def test_search_command_forces_a_search(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome())
+        msg = FakeMessage("/search capital of australia")
+        await user_handlers.search_cmd(make_update(msg), make_context(ctx, ["capital", "of", "australia"]))
+        text, _, kwargs = ctx.search.calls[0]
+        self.assertEqual(text, "capital of australia")
+        self.assertTrue(kwargs["force"])
+        self.assertEqual(len(msg.replies), 2)
+
+    async def test_search_command_usage_and_disabled_messages(self):
+        ctx = make_ctx()
+        empty = FakeMessage("/search")
+        await user_handlers.search_cmd(make_update(empty), make_context(ctx, []))
+        self.assertIn("Usage: /search", empty.texts[0])
+        off = FakeMessage("/search x")
+        await user_handlers.search_cmd(make_update(off), make_context(ctx, ["x"]))  # ctx.search is None
+        self.assertIn("isn't enabled", off.texts[0])
+
+    async def test_search_command_works_in_groups_without_a_mention(self):
+        ctx = make_ctx()
+        ctx.search = FakeSearchService(answer_outcome())
+        msg = FakeMessage("/search weather", FakeChat("group", -100))
+        await user_handlers.search_cmd(make_update(msg), make_context(ctx, ["weather"]))
+        self.assertEqual(len(ctx.search.calls), 1)
+
+    async def test_search_respects_the_chat_cooldown(self):
+        ctx = make_ctx()
+        ctx.config.chat_cooldown = 60.0
+        ctx.search = FakeSearchService(answer_outcome())
+        await user_handlers.search_cmd(make_update(FakeMessage("/search a")), make_context(ctx, ["a"]))
+        second = FakeMessage("/search b")
+        await user_handlers.search_cmd(make_update(second), make_context(ctx, ["b"]))
+        self.assertEqual(len(ctx.search.calls), 1)
+        self.assertIn("slow", second.texts[0])
+
+    async def test_real_service_end_to_end_with_followup(self):
+        results = [SearchResult("Live score", "https://www.espn.com/m/1", "India 250/4", None, 0.9)]
+        router_outputs = [
+            '{"action": "search", "query": "india score", "topic": "news", "time_range": "day"}',
+            '{"action": "reuse", "query": "india score"}',
+        ]
+        answers = ["India are 250/4 [1] see https://fake.example/x", "The batter is Kohli [1]."]
+        search_calls = []
+
+        def fake_ask(api_key, model, messages, **kwargs):
+            if model == "router-model":
+                return router_outputs.pop(0), None
+            return answers.pop(0), None
+
+        def fake_search(api_key, query, **kwargs):
+            search_calls.append(query)
+            return results
+
+        ctx = make_ctx(search_router_model="router-model", tavily_api_key="tvly-testkey123")
+        ctx.search = SearchService(ctx.config, ctx.repo, ask=fake_ask, search=fake_search, clock=FakeClock(1_800_000_000.0))
+
+        first = FakeMessage("india score today?")
+        await user_handlers.chat(make_update(first), make_context(ctx))
+        self.assertEqual(first.texts[0], "India are 250/4 [1] see")  # invented link removed
+        self.assertIn("https://www.espn.com/m/1", first.replies[1][0])
+
+        ctx.chat_cooldown = 0
+        second = FakeMessage("and who is batting?")
+        await user_handlers.chat(make_update(second), make_context(ctx))
+        await ctx.search.drain()
+        await settle(ctx)
+        self.assertEqual(second.texts[0], "The batter is Kohli [1].")
+        self.assertIn("earlier search", second.replies[1][0])
+        self.assertEqual(search_calls, ["india score"])  # follow-up used the stored results
+        history = [m["content"] for m in await ctx.repo.get_history(1)]
+        self.assertEqual(history[0], "india score today?")
+        self.assertEqual((await ctx.repo.get_counters())["searches"], 1)
+
+
 class FakeTelegramFile:
     def __init__(self, data):
         self.data = data
@@ -354,6 +537,23 @@ class AdminHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Database reachable now: yes", text)
         self.assertIn("Groq key: configured", text)
         self.assertNotIn("k\n", text.replace("configured", ""))  # key value never shown
+
+    async def test_health_and_stats_report_web_search_state(self):
+        ctx = make_ctx()
+        off = FakeMessage("/health")
+        await admin_handlers.health_cmd(make_update(off, user_id=ADMIN), make_context(ctx))
+        self.assertIn("Web search: off", off.texts[0])
+
+        ctx.config.tavily_api_key = "tvly-testkey123"
+        ctx.search = SearchService(ctx.config, ctx.repo, clock=FakeClock(1_800_000_000.0))
+        await ctx.repo.record_search(ctx.search._month_key())
+        on = FakeMessage("/health")
+        await admin_handlers.health_cmd(make_update(on, user_id=ADMIN), make_context(ctx))
+        self.assertIn("Web search: on (Tavily), credits this month 1/900", on.texts[0])
+        self.assertNotIn("tvly-", on.texts[0])  # the key is never shown
+        stats = FakeMessage("/stats")
+        await admin_handlers.stats_cmd(make_update(stats, user_id=ADMIN), make_context(ctx))
+        self.assertIn("Web searches: 1", stats.texts[0])
 
     async def test_health_flags_local_storage(self):
         ctx = make_ctx()

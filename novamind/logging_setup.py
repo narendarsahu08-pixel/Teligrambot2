@@ -17,6 +17,8 @@ _PATTERNS: List[Tuple["re.Pattern[str]", str]] = [
     (re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}"), "[REDACTED_TELEGRAM_TOKEN]"),
     # Groq API keys
     (re.compile(r"gsk_[A-Za-z0-9]{10,}"), "[REDACTED_GROQ_KEY]"),
+    # Tavily API keys
+    (re.compile(r"tvly-[A-Za-z0-9_-]{8,}"), "[REDACTED_TAVILY_KEY]"),
     # Authorization headers
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     # JWT-style tokens (Turso auth tokens)

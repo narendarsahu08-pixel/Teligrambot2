@@ -19,12 +19,14 @@ from novamind.handlers import AppContext
 from novamind.handlers.admin import register_admin_handlers
 from novamind.handlers.user import register_user_handlers
 from novamind.logging_setup import redact, setup_logging
+from novamind.search.service import SearchService
 from novamind.web import start_web_threads
 
 logger = logging.getLogger("novamind")
 
 USER_COMMANDS = [
     BotCommand("start", "Start the bot"),
+    BotCommand("search", "Search the live web: /search <question>"),
     BotCommand("image", "Generate an image: /image <description>"),
     BotCommand("reset", "Clear chat memory"),
     BotCommand("model", "Change AI model"),
@@ -40,6 +42,8 @@ ADMIN_COMMANDS = USER_COMMANDS + [
 
 async def _check_models(config: Config) -> None:
     wanted = {config.groq_model, *MODELS.values()}
+    if config.search_active:
+        wanted.add(config.search_router_model)
     missing = await asyncio.to_thread(find_missing_models, config.groq_api_key, wanted)
     if missing is None:
         logger.info("Could not verify model availability with Groq (will find out on first use).")
@@ -61,6 +65,8 @@ async def _close_db(ctx: AppContext) -> None:
     ctx.background = []
     if ctx.tasks:
         await asyncio.wait(list(ctx.tasks), timeout=5)
+    if ctx.search is not None:
+        await ctx.search.drain()
     if ctx.db is not None:
         await ctx.db.close()
         ctx.db = None
@@ -76,6 +82,11 @@ async def post_init(application: Application) -> None:
     ctx.repo = Repository(
         ctx.db, history_limit=config.history_limit, max_cached_chats=config.max_cached_chats
     )
+    ctx.search = SearchService(config, ctx.repo) if config.search_active else None
+    if ctx.search is not None:
+        logger.info("Live web search enabled (Tavily, monthly budget %s credits).", config.search_monthly_budget or "unlimited")
+    else:
+        logger.info("Live web search is disabled.")
     try:
         await ctx.repo.ensure_ready()
         logger.info("Database connected (%s), schema v%d.", ctx.db.backend_name, LATEST_VERSION)

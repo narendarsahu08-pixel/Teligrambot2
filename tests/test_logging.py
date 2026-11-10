@@ -7,6 +7,7 @@ from novamind.logging_setup import RedactingFormatter, redact, register_secrets,
 
 TG_TOKEN = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"  # fake, token-shaped
 GROQ_KEY = "gsk_" + "a1B2c3D4" * 5  # fake
+TAVILY_KEY = "tvly-dev-AbCdEf1234567890"  # fake
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop"  # fake
 
 
@@ -20,6 +21,11 @@ class RedactionTests(unittest.TestCase):
 
     def test_groq_key(self):
         self.assertNotIn(GROQ_KEY, redact(f"key is {GROQ_KEY}!"))
+
+    def test_tavily_key(self):
+        out = redact(f"calling search with {TAVILY_KEY} now")
+        self.assertNotIn(TAVILY_KEY, out)
+        self.assertNotIn("AbCdEf1234567890", out)
 
     def test_bearer_header_and_jwt(self):
         out = redact(f"Authorization: Bearer {JWT}")

@@ -53,6 +53,12 @@ class Config:
     image_cooldown: float = 15.0
     max_input_chars: int = 4000
     max_backup_bytes: int = 15_000_000
+    tavily_api_key: Optional[str] = None
+    search_enabled: bool = True
+    search_max_results: int = 5
+    search_monthly_budget: int = 900
+    search_user_daily_limit: int = 20
+    search_router_model: str = "openai/gpt-oss-20b"
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
@@ -60,9 +66,18 @@ class Config:
     def uses_turso(self) -> bool:
         return bool(self.turso_url and self.turso_token)
 
+    @property
+    def search_active(self) -> bool:
+        """Live web search runs only when it is enabled AND a Tavily key is configured."""
+        return bool(self.search_enabled and self.tavily_api_key)
+
     def secrets(self) -> List[str]:
         """Values that must never appear in logs."""
-        return [s for s in (self.telegram_token, self.groq_api_key, self.turso_token) if s]
+        return [
+            s
+            for s in (self.telegram_token, self.groq_api_key, self.turso_token, self.tavily_api_key)
+            if s
+        ]
 
 
 def _clean(env: Mapping[str, str], name: str) -> Optional[str]:
@@ -71,6 +86,19 @@ def _clean(env: Mapping[str, str], name: str) -> Optional[str]:
         return None
     value = value.strip()
     return value or None
+
+
+def _flag(env: Mapping[str, str], name: str, default: bool, warnings: List[str]) -> bool:
+    raw = _clean(env, name)
+    if raw is None:
+        return default
+    lowered = raw.lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    warnings.append(f"{name} must be true or false; using the default ({default}).")
+    return default
 
 
 def _number(
@@ -158,6 +186,19 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
     retention = _number(env, "RETENTION_DAYS", 30, int, 0, warnings)
     port = _number(env, "PORT", 8080, int, 1, warnings)
 
+    tavily_key = _clean(env, "TAVILY_API_KEY")
+    search_enabled = _flag(env, "SEARCH_ENABLED", True, warnings)
+    max_results = _number(env, "SEARCH_MAX_RESULTS", 5, int, 1, warnings)
+    if max_results > 10:
+        warnings.append("SEARCH_MAX_RESULTS is capped at 10.")
+        max_results = 10
+    budget = _number(env, "SEARCH_MONTHLY_BUDGET", 900, int, 0, warnings)
+    user_limit = _number(env, "SEARCH_USER_DAILY_LIMIT", 20, int, 0, warnings)
+    if not tavily_key:
+        warnings.append("TAVILY_API_KEY is not set: live web search is disabled.")
+    elif not search_enabled:
+        warnings.append("SEARCH_ENABLED is off: live web search is disabled.")
+
     return Config(
         telegram_token=token,
         groq_api_key=groq_key,
@@ -171,6 +212,12 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         log_level=log_level,
         render_external_url=_clean(env, "RENDER_EXTERNAL_URL"),
         port=port,
+        tavily_api_key=tavily_key,
+        search_enabled=search_enabled,
+        search_max_results=max_results,
+        search_monthly_budget=budget,
+        search_user_daily_limit=user_limit,
+        search_router_model=_clean(env, "SEARCH_ROUTER_MODEL") or "openai/gpt-oss-20b",
         warnings=warnings,
         errors=errors,
     )

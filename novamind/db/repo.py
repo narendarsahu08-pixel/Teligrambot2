@@ -19,7 +19,7 @@ from novamind.db.migrations import migrate
 
 logger = logging.getLogger(__name__)
 
-COUNTER_NAMES = ("messages", "images", "errors")
+COUNTER_NAMES = ("messages", "images", "errors", "searches")
 
 _UPSERT_USER = (
     "INSERT INTO users(user_id, first_seen, last_seen, message_count) VALUES(?, ?, ?, ?) "
@@ -45,6 +45,11 @@ _SET_MODEL = (
 _SET_META = (
     "INSERT INTO meta(key, value) VALUES(?, ?) "
     "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+)
+_INCR_META_INT = (
+    "INSERT INTO meta(key, value) VALUES(?, ?) "
+    "ON CONFLICT(key) DO UPDATE SET "
+    "value = CAST(CAST(meta.value AS INTEGER) + CAST(excluded.value AS INTEGER) AS TEXT)"
 )
 _TABLE_COUNTS = (
     "SELECT 'users' AS name, COUNT(*) AS n FROM users "
@@ -217,6 +222,23 @@ class Repository:
     async def set_meta(self, key: str, value: str) -> None:
         await self.ensure_ready()
         await self._db.execute(_SET_META, (key, value))
+
+    async def get_meta_int(self, key: str) -> int:
+        value = await self.get_meta(key)
+        try:
+            return int(value) if value is not None else 0
+        except ValueError:
+            return 0
+
+    async def record_search(self, budget_key: str, credits: int = 1) -> None:
+        """Count one live web search (total counter + monthly budget) in ONE transaction."""
+        await self.ensure_ready()
+        await self._db.batch(
+            [
+                (_INCR_COUNTER, ("searches", 1)),
+                (_INCR_META_INT, (budget_key, str(credits))),
+            ]
+        )
 
     # ------------------------------------------------------------------ maintenance
     async def cleanup_old_messages(self, retention_days: int) -> int:

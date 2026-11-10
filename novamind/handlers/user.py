@@ -14,12 +14,20 @@ from novamind.ai.groq import MODELS, SYSTEM_PROMPT, ask_groq, fetch_image
 from novamind.ai.text import IDENTITY_Q, clean_latex, fix_identity, split_message
 from novamind.db.client import DatabaseError
 from novamind.handlers import AppContext, get_ctx
+from novamind.search.service import ANSWER, FAILED, SearchOutcome
+
+try:  # python-telegram-bot >= 20.8
+    from telegram import LinkPreviewOptions
+except ImportError:  # pragma: no cover - older library versions
+    LinkPreviewOptions = None
 
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = (
     "NovaMind AI - commands:\n\n"
     "/image <description> - generate an image\n"
+    "/search <question> - search the live web (I also do this automatically for news, scores, "
+    "weather, prices and other current topics)\n"
     "/reset - clear my memory of this chat\n"
     "/model - see or change the AI model\n"
     "/help - show this message\n\n"
@@ -155,9 +163,28 @@ async def model_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # --------------------------------------------------------------------------- chat
+def _no_preview() -> dict:
+    """Keyword arguments that stop Telegram from expanding link previews."""
+    if LinkPreviewOptions is not None:
+        return {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
+    return {"disable_web_page_preview": True}
+
+
+async def send_sources(message: Any, outcome: SearchOutcome) -> None:
+    """Send the clickable source list (HTML links built from real search results)."""
+    if not outcome.sources_html:
+        return
+    try:
+        await message.reply_text(outcome.sources_html, parse_mode="HTML", **_no_preview())
+    except Exception:
+        try:
+            await message.reply_text(outcome.sources_plain, **_no_preview())
+        except Exception:
+            await message.reply_text(outcome.sources_plain)
+
+
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    ctx = get_ctx(context)
-    config = ctx.config
+    config = get_ctx(context).config
     msg = update.message
     if not msg or not msg.text:
         return
@@ -180,10 +207,32 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not text:
             return
 
-    text = text[: config.max_input_chars]
+    await _respond(update, context, text[: config.max_input_chars])
+
+
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/search <question>: always runs a live web search."""
+    ctx = get_ctx(context)
+    msg = update.effective_message
+    if msg is None:
+        return
+    question = " ".join(context.args or []).strip()
+    if not question:
+        await msg.reply_text("Usage: /search <question>\nExample: /search today's India vs Australia score")
+        return
+    if ctx.search is None or not ctx.search.enabled:
+        await msg.reply_text("Live web search isn't enabled on this bot.")
+        return
+    await _respond(update, context, question[: ctx.config.max_input_chars], force_search=True)
+
+
+async def _respond(update: Update, context: Any, text: str, *, force_search: bool = False) -> None:
+    ctx = get_ctx(context)
+    config = ctx.config
+    msg = update.message or update.effective_message
     user = update.effective_user
     chat_obj = update.effective_chat
-    if user is None or chat_obj is None:
+    if msg is None or user is None or chat_obj is None:
         return
     user_id, chat_id = user.id, chat_obj.id
 
@@ -193,18 +242,35 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     history = await _history(ctx, chat_id)
     model = await _model_for(ctx, chat_id)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
-    messages.append({"role": "user", "content": text})
 
+    outcome = None
+    reply = error = None
     stop = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.TYPING, stop))
     try:
-        reply, error = await asyncio.to_thread(ask_groq, config.groq_api_key, model, messages)
+        if ctx.search is not None and ctx.search.enabled:
+            outcome = await ctx.search.handle(
+                text, history, user_id=user_id, chat_id=chat_id, model=model, force=force_search
+            )
+        if outcome is None or outcome.kind not in (ANSWER, FAILED):
+            messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+            messages.append({"role": "user", "content": text})
+            reply, error = await asyncio.to_thread(ask_groq, config.groq_api_key, model, messages)
     finally:
         stop.set()
         await typing_task
 
-    if error or reply is None:
+    # Live search was needed but could not be completed: say so, never guess.
+    if outcome is not None and outcome.kind == FAILED:
+        ctx.spawn(_bump(ctx, "errors"), "count-error")
+        await msg.reply_text(outcome.text)
+        await send_sources(msg, outcome)
+        return
+
+    searched = outcome is not None and outcome.kind == ANSWER
+    if searched:
+        reply = outcome.text
+    elif error or reply is None:
         ctx.spawn(_bump(ctx, "errors"), "count-error")
         await msg.reply_text(error or "Something went wrong. Please try again.")
         return
@@ -213,6 +279,11 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ctx.repo.remember_exchange(chat_id, text, reply)
     ctx.spawn(_persist_exchange(ctx, chat_id, user_id, text, reply), "persist-exchange")
 
+    if searched:
+        # No identity rewriting here: search answers may legitimately mention other companies.
+        await send_long_message(msg, clean_latex(reply))
+        await send_sources(msg, outcome)
+        return
     if IDENTITY_Q.search(text):
         reply = fix_identity(reply)
     await send_long_message(msg, clean_latex(reply))
@@ -269,5 +340,6 @@ def register_user_handlers(application: Any) -> None:
     application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("reset", reset_cmd))
     application.add_handler(CommandHandler("model", model_cmd))
+    application.add_handler(CommandHandler("search", search_cmd))
     application.add_handler(CommandHandler(["image", "imagine"], generate_image))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))

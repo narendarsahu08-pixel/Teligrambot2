@@ -130,7 +130,7 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
         await repo.persist_exchange(2, 11, "q", "a")
         await repo.incr_counter("images")
         await repo.incr_counter("errors", 3)
-        self.assertEqual(await repo.get_counters(), {"messages": 3, "images": 1, "errors": 3})
+        self.assertEqual(await repo.get_counters(), {"messages": 3, "images": 1, "errors": 3, "searches": 0})
         self.assertEqual(await repo.count_users(), 2)
         row = await repo._db.fetchone("SELECT message_count FROM users WHERE user_id = 10")
         self.assertEqual(row["message_count"], 2)
@@ -148,6 +148,21 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
         await repo.set_meta("k", "1")
         await repo.set_meta("k", "2")
         self.assertEqual(await repo.get_meta("k"), "2")
+
+    async def test_record_search_updates_counter_and_monthly_budget_atomically(self):
+        repo = make_repo()
+        self.assertEqual(await repo.get_meta_int("search_credits:2026-11"), 0)
+        await repo.record_search("search_credits:2026-11")
+        await repo.record_search("search_credits:2026-11")
+        await repo.record_search("search_credits:2026-12")
+        self.assertEqual(await repo.get_meta_int("search_credits:2026-11"), 2)
+        self.assertEqual(await repo.get_meta_int("search_credits:2026-12"), 1)
+        self.assertEqual((await repo.get_counters())["searches"], 3)
+
+    async def test_get_meta_int_ignores_garbage(self):
+        repo = make_repo()
+        await repo.set_meta("x", "not a number")
+        self.assertEqual(await repo.get_meta_int("x"), 0)
 
     async def test_retention_cleanup(self):
         clock = FakeClock(1_000_000)

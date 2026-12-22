@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 import re
 from typing import Any, List
@@ -11,6 +12,7 @@ from telegram.constants import ChatAction
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from novamind.ai.groq import SYSTEM_PROMPT, fetch_image
+from novamind.ai.images import create_image
 from novamind.ai.text import IDENTITY_Q, clean_latex, fix_identity, split_message
 from novamind.db.client import DatabaseError
 from novamind.handlers import AppContext, get_ctx
@@ -273,6 +275,9 @@ async def _respond(update: Update, context: Any, text: str, *, force_search: boo
     await send_long_message(msg, clean_latex(reply) + suffix)
 
 
+_image_usage: dict = {}
+
+
 async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     ctx = get_ctx(context)
     config = ctx.config
@@ -291,16 +296,32 @@ async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await msg.reply_text("Ek image ke baad thoda ruko, phir dobara try karo.")
         return
 
+    # Per-user daily limit (kept in memory; the admin is exempt; 0 means no limit).
+    today = datetime.now(timezone.utc).date()
+    if _image_usage.get("day") != today:
+        _image_usage.clear()
+        _image_usage["day"] = today
+    counted = bool(config.image_daily_limit) and user.id != config.admin_id
+    if counted:
+        if _image_usage.get(user.id, 0) >= config.image_daily_limit:
+            await msg.reply_text(f"Aaj ki image limit ({config.image_daily_limit}) poori ho gayi. Kal try karo.")
+            return
+        _image_usage[user.id] = _image_usage.get(user.id, 0) + 1
+
     status = await msg.reply_text("Generating image, please wait...")
     stop = asyncio.Event()
     action_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.UPLOAD_PHOTO, stop))
     try:
-        image_bytes, error = await asyncio.to_thread(fetch_image, prompt)
+        image_bytes, error = await asyncio.to_thread(
+            create_image, prompt, config, getattr(ctx.ai, "tracker", None), fetch_image, asyncio.get_running_loop()
+        )
     finally:
         stop.set()
         await action_task
 
     if error or not image_bytes:
+        if counted:
+            _image_usage[user.id] -= 1
         logger.warning("Image generation failed: %s", error)
         ctx.spawn(_bump(ctx, "errors"), "count-error")
         await status.edit_text("Sorry, image generation failed. Try again in a minute.")

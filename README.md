@@ -1,4 +1,4 @@
-# NovaMind AI — Telegram Multi-Provider Free AI Bot (v2.3.2)
+# NovaMind AI — Telegram Multi-Provider Free AI Bot (v2.4.0)
 
 NovaMind AI is a Python Telegram assistant (`python bot.py`) built around a strict **free-only** multi-provider AI router, live Tavily web search with citation grounding, persistent Turso/SQLite memory, and automated encrypted/compressed Telegram backups.
 
@@ -12,7 +12,7 @@ NovaMind AI is a Python Telegram assistant (`python bot.py`) built around a stri
   - Automatic request classification (`chat`, `code`, `reasoning`, `quick`, `long`), quota/headroom-aware ranking, per-user `/model` choices (`smart`, `default`, `fast`, `<provider>`, `<number>`, `<provider>:<model-id>`), and `/model fallback on|off|status`.
   - Sequential fallback on temporary errors (rate limits, timeouts, 5xx, model unavailability) with persistent cooldowns; never falls back on invalid credentials, invalid requests, or safety blocks.
 - **Live Web Search**: Tavily integration (`/search` and automatic detection for current news, sports, weather, prices, etc.) with LLM routing, keyword fallback, URL/citation verification, and monthly/daily credit caps.
-- **Telegram Chat & Utilities**: Conversation memory (`/reset`), group `@mention`/reply support, `/image` (Pollinations), LaTeX-to-Unicode cleanup, identity normalization, and admin commands (`/stats`, `/health`, `/providers`, `/backup`, `/restore`).
+- **Telegram Chat & Utilities**: Conversation memory (`/reset`), group `@mention`/reply support, `/image` (Cloudflare FLUX with Pollinations backup, daily per-user limit), LaTeX-to-Unicode cleanup, identity normalization, and admin commands (`/stats`, `/health`, `/providers`, `/backup`, `/restore`).
 - **Storage**: Turso Cloud (`libsql://` / Hrana over HTTP) with circuit breaker and retries, plus local SQLite fallback (`novamind.db`).
 
 ## Quick Start

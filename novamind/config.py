@@ -51,6 +51,7 @@ class Config:
     max_cached_chats: int = 500
     chat_cooldown: float = 2.0
     image_cooldown: float = 15.0
+    image_daily_limit: int = 10
     max_input_chars: int = 4000
     max_backup_bytes: int = 15_000_000
     tavily_api_key: Optional[str] = None
@@ -271,6 +272,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
 
     return Config(
         telegram_token=token,
+        image_daily_limit=_number(env, "IMAGE_DAILY_LIMIT", 10, int, 0, warnings),
         groq_api_key=groq_key,
         groq_model=model,
         admin_id=admin_id,

@@ -1,4 +1,4 @@
-# NovaMind AI v2.4.0: Deployment Guide (free multi-provider AI + live web search)
+# NovaMind AI v2.5.0: Deployment Guide (free multi-provider AI + live web search)
 
 Telegram bot on **Render (free)**. AI answers come from up to **ten free AI providers** (Groq, Google Gemini, OpenRouter free models, FreeModel.in free models, Mistral, Cloudflare Workers AI, SambaNova, Z.ai, and the private-testing-only Cohere and NVIDIA). **Turso** gives persistent storage and **Tavily** gives live web search. The exact free model IDs, limits and sources are in **PROVIDERS.md**.
 Entry point: `python bot.py`.

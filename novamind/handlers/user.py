@@ -12,7 +12,7 @@ from telegram.constants import ChatAction
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
 from novamind.ai.groq import SYSTEM_PROMPT, fetch_image
-from novamind.ai.images import create_image
+from novamind.ai.images import create_image, enhance_prompt
 from novamind.ai.text import IDENTITY_Q, clean_latex, fix_identity, split_message
 from novamind.db.client import DatabaseError
 from novamind.handlers import AppContext, get_ctx
@@ -312,8 +312,9 @@ async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     stop = asyncio.Event()
     action_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.UPLOAD_PHOTO, stop))
     try:
+        detailed = await enhance_prompt(ctx.ai, prompt, user.id)
         image_bytes, error = await asyncio.to_thread(
-            create_image, prompt, config, getattr(ctx.ai, "tracker", None), fetch_image, asyncio.get_running_loop()
+            create_image, detailed, config, getattr(ctx.ai, "tracker", None), fetch_image, asyncio.get_running_loop()
         )
     finally:
         stop.set()

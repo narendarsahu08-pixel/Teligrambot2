@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Tuple
 
 from novamind.db.client import Database, DatabaseError
-from novamind.db.migrations import LATEST_VERSION, current_version, migrate
+from novamind.db.migrations import LATEST_VERSION, LEGACY_PREFS_SQL, current_version, migrate
+from novamind.logging_setup import redact
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,12 @@ TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "chat_settings": ("chat_id", "model", "updated_at"),
     "messages": ("id", "chat_id", "role", "content", "created_at"),
     "counters": ("name", "value"),
+    "user_ai_prefs": ("user_id", "mode", "provider", "model_key", "fallback", "updated_at"),
 }
+
+# Tables present in schema v1 backups (made by v2.1 and earlier). Provider usage/state tables are
+# operational data and are intentionally NOT backed up.
+LEGACY_TABLES = ("users", "chat_settings", "messages", "counters")
 
 # Column kinds used for validation: int, str, str? (nullable), role.
 _COLUMN_KINDS: Dict[str, Tuple[str, ...]] = {
@@ -43,6 +49,7 @@ _COLUMN_KINDS: Dict[str, Tuple[str, ...]] = {
     "chat_settings": ("int", "str?", "int"),
     "messages": ("int", "int", "role", "str", "int"),
     "counters": ("str", "int"),
+    "user_ai_prefs": ("int", "mode", "str?", "str?", "int", "int"),
 }
 
 
@@ -105,6 +112,8 @@ def _check_value(kind: str, value: Any) -> bool:
         return value is None or isinstance(value, str)
     if kind == "role":
         return value in ("user", "assistant")
+    if kind == "mode":
+        return value in ("default", "auto", "provider", "model")
     return False
 
 
@@ -138,11 +147,15 @@ def parse_backup(data: bytes, max_bytes: int) -> Dict[str, Any]:
         raise BackupError("This backup was made by a newer bot version. Update the bot first.")
 
     columns = payload.get("columns")
-    expected = {t: list(c) for t, c in TABLE_COLUMNS.items()}
-    if columns != expected:
+    # v1 backups (from v2.1 and earlier) lack the per-user preference table; newer ones have all tables.
+    required = list(TABLE_COLUMNS) if schema_version >= 2 else list(LEGACY_TABLES)
+    if not isinstance(columns, dict) or set(columns) != set(required):
         raise BackupError("The backup's table layout does not match this bot version.")
+    for table in required:
+        if columns.get(table) != list(TABLE_COLUMNS[table]):
+            raise BackupError("The backup's table layout does not match this bot version.")
     tables = payload.get("tables")
-    if not isinstance(tables, dict) or set(tables) != set(TABLE_COLUMNS):
+    if not isinstance(tables, dict) or set(tables) != set(required):
         raise BackupError("The backup is missing tables.")
 
     total = 0
@@ -173,12 +186,17 @@ async def restore_backup(db: Database, data: bytes, max_bytes: int) -> Dict[str,
     for table in reversed(list(TABLE_COLUMNS)):
         statements.append((f"DELETE FROM {table}", ()))
     for table, columns in TABLE_COLUMNS.items():
+        if table not in payload["tables"]:
+            continue
         sql = (
             f"INSERT INTO {table} ({', '.join(columns)}) "
             f"VALUES ({', '.join('?' for _ in columns)})"
         )
         for row in payload["tables"][table]:
             statements.append((sql, tuple(row)))
+    if "user_ai_prefs" not in payload["tables"]:
+        # Old (v1) backup: rebuild per-user model choices from the restored per-chat settings.
+        statements.append((LEGACY_PREFS_SQL, ()))
     await db.batch(statements)
     counts = summarize(payload)
     logger.info("Backup restored: %s", counts)
@@ -220,5 +238,5 @@ async def backup_loop(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Automatic backup failed: %s: %s", type(exc).__name__, exc)
+            logger.warning("Automatic backup failed: %s: %s", type(exc).__name__, redact(str(exc)))
         await asyncio.sleep(check_interval)

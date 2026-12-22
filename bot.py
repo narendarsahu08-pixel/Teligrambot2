@@ -9,7 +9,6 @@ from typing import Any
 from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.ext import Application, ContextTypes
 
-from novamind.ai.groq import MODELS, find_missing_models
 from novamind.config import Config, load_config
 from novamind.db.backup import backup_loop, create_backup_file
 from novamind.db.client import DatabaseError, create_database
@@ -17,8 +16,15 @@ from novamind.db.migrations import LATEST_VERSION
 from novamind.db.repo import Repository, cleanup_loop
 from novamind.handlers import AppContext
 from novamind.handlers.admin import register_admin_handlers
+from novamind.handlers.models import register_model_handlers
 from novamind.handlers.user import register_user_handlers
 from novamind.logging_setup import redact, setup_logging
+from novamind.providers.adapters import build_adapters
+from novamind.providers.catalog import PROVIDERS
+from novamind.providers.http import HttpxClient
+from novamind.providers.policy import FreePolicy
+from novamind.providers.quota import QuotaTracker, apply_overrides
+from novamind.providers.router import AIRouter
 from novamind.search.service import SearchService
 from novamind.web import start_web_threads
 
@@ -29,32 +35,31 @@ USER_COMMANDS = [
     BotCommand("search", "Search the live web: /search <question>"),
     BotCommand("image", "Generate an image: /image <description>"),
     BotCommand("reset", "Clear chat memory"),
-    BotCommand("model", "Change AI model"),
+    BotCommand("model", "Choose the AI model (try /model smart)"),
+    BotCommand("models", "List the free AI models available"),
     BotCommand("help", "Show help"),
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
     BotCommand("stats", "Bot statistics (admin)"),
     BotCommand("health", "Health check (admin)"),
+    BotCommand("providers", "AI provider usage and quota (admin)"),
     BotCommand("backup", "Send a database backup (admin)"),
     BotCommand("restore", "Restore a backup (admin)"),
 ]
 
 
-async def _check_models(config: Config) -> None:
-    wanted = {config.groq_model, *MODELS.values()}
-    if config.search_active:
-        wanted.add(config.search_router_model)
-    missing = await asyncio.to_thread(find_missing_models, config.groq_api_key, wanted)
-    if missing is None:
-        logger.info("Could not verify model availability with Groq (will find out on first use).")
-    elif missing:
-        logger.warning(
-            "These models are NOT in Groq's current model list: %s. Update GROQ_MODEL or the "
-            "model list (Groq retires models regularly).",
-            ", ".join(missing),
-        )
-    else:
-        logger.info("All configured models are available on Groq.")
+async def _ai_maintenance(ctx: AppContext) -> None:
+    """Re-check provider model lists / OpenRouter free models every 6 hours (10 min after a failed discovery)."""
+    while True:
+        await asyncio.sleep(600 if ctx.ai.discovery_pending() else 6 * 3600)
+        try:
+            await ctx.ai.refresh_models()
+            if ctx.repo is not None:
+                await ctx.repo.cleanup_provider_usage()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("AI maintenance failed: %s", type(exc).__name__)
 
 
 async def _close_db(ctx: AppContext) -> None:
@@ -67,6 +72,11 @@ async def _close_db(ctx: AppContext) -> None:
         await asyncio.wait(list(ctx.tasks), timeout=5)
     if ctx.search is not None:
         await ctx.search.drain()
+    if ctx.ai is not None:
+        await ctx.ai.tracker.drain()
+    if ctx.http is not None:
+        await ctx.http.aclose()
+        ctx.http = None
     if ctx.db is not None:
         await ctx.db.close()
         ctx.db = None
@@ -82,7 +92,17 @@ async def post_init(application: Application) -> None:
     ctx.repo = Repository(
         ctx.db, history_limit=config.history_limit, max_cached_chats=config.max_cached_chats
     )
-    ctx.search = SearchService(config, ctx.repo) if config.search_active else None
+    # ---- multi-provider, free-only AI (async httpx client shared by every provider)
+    ctx.http = HttpxClient()
+    adapters = build_adapters(config.provider_credentials, ctx.http)
+    policy = FreePolicy(
+        allow_nonproduction=config.ai_allow_nonproduction,
+        admin_id=config.admin_id,
+        disabled=config.ai_disabled_providers,
+    )
+    limits = apply_overrides({n: p.limits for n, p in PROVIDERS.items()}, config.ai_limit_overrides)
+    ctx.ai = AIRouter(config, policy, adapters, QuotaTracker(ctx.repo, limits=limits))
+    ctx.search = SearchService(config, ctx.repo, ai=ctx.ai) if config.search_active else None
     if ctx.search is not None:
         logger.info("Live web search enabled (Tavily, monthly budget %s credits).", config.search_monthly_budget or "unlimited")
     else:
@@ -95,6 +115,13 @@ async def post_init(application: Application) -> None:
             "Database NOT ready at startup (%s). The bot keeps running and will retry.",
             redact(str(exc)),
         )
+
+    try:
+        await ctx.ai.start()
+        enabled = {name: sum(1 for m in policy.all_models() if m.provider == name) for name in ctx.ai.adapters}
+        logger.info("AI providers enabled: %s", ", ".join(f"{n} ({c} models)" for n, c in sorted(enabled.items())) or "none")
+    except Exception as exc:  # starting the router must never stop the bot
+        logger.error("AI router start-up problem: %s: %s", type(exc).__name__, redact(str(exc)))
 
     try:
         await application.bot.set_my_commands(USER_COMMANDS)
@@ -126,7 +153,7 @@ async def post_init(application: Application) -> None:
     ctx.background.append(
         loop.create_task(cleanup_loop(ctx.repo, config.retention_days), name="cleanup-loop")
     )
-    ctx.spawn(_check_models(config), "check-models")
+    ctx.background.append(loop.create_task(_ai_maintenance(ctx), name="ai-maintenance"))
 
 
 async def post_shutdown(application: Application) -> None:
@@ -148,6 +175,7 @@ def build_application(ctx: AppContext) -> Application:
     )
     application.bot_data["ctx"] = ctx
     register_user_handlers(application)
+    register_model_handlers(application)
     register_admin_handlers(application)
     application.add_error_handler(on_error)
     return application

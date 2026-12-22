@@ -23,7 +23,11 @@ from novamind.db.client import TransientDatabaseError
 from novamind.db.repo import Repository
 from novamind.search.service import ANSWER, FAILED, NONE, SearchOutcome, SearchService
 from novamind.search.tavily import SearchResult
+from contextlib import contextmanager
+
+from novamind.providers.types import AIResult, UserPref
 from tests.helpers import FakeClock, FlakyBackend, make_db
+from tests.helpers_ai import make_router as make_ai_kit
 
 ADMIN = 4242
 BOT_ID = 999
@@ -88,11 +92,34 @@ def make_update(message, user_id=10, chat=None):
     )
 
 
+class _MockAI:
+    """Stands in for the AIRouter in handler tests. ``mock(api_key, pref, messages) -> (text, error)``."""
+
+    def __init__(self, mock_fn, notice=None):
+        self.mock = mock_fn
+        self.notice = notice
+        self.calls = []
+
+    async def complete(self, messages, *, user_id, pref=None, purpose="chat", max_tokens=None, timeout=None):
+        self.calls.append({"user_id": user_id, "pref": pref, "purpose": purpose})
+        text, error = self.mock(None, pref, messages)
+        return AIResult(text=text, error=error, notice=self.notice if text else None)
+
+
+@contextmanager
+def ask_patch(ctx, return_value=("ok", None), notice=None):
+    """Replacement for the old Groq-only patch: installs a fake AI router on the context."""
+    mocker = mock.MagicMock(return_value=return_value)
+    ctx.ai = _MockAI(mocker, notice)
+    yield mocker
+
+
 def make_ctx(db=None, **config_kwargs):
     config = Config(admin_id=ADMIN, groq_api_key="k", chat_cooldown=0.0, image_cooldown=0.0, **config_kwargs)
     ctx = AppContext(config)
     ctx.db = db or make_db()
     ctx.repo = Repository(ctx.db)
+    ctx.ai = _MockAI(mock.MagicMock(return_value=("ok", None)))
     return ctx
 
 
@@ -113,7 +140,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_chat_replies_remembers_and_persists(self):
         ctx = make_ctx()
         msg = FakeMessage("hello bot")
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("Hi there!", None)) as ask:
+        with ask_patch(ctx, ("Hi there!", None)) as ask:
             await user_handlers.chat(make_update(msg), make_context(ctx))
             await settle(ctx)
         self.assertEqual(msg.texts, ["Hi there!"])
@@ -125,7 +152,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_second_message_includes_history(self):
         ctx = make_ctx()
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("ok", None)) as ask:
+        with ask_patch(ctx, ("ok", None)) as ask:
             for text in ("first", "second"):
                 await user_handlers.chat(make_update(FakeMessage(text)), make_context(ctx))
                 await settle(ctx)
@@ -135,7 +162,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_cooldown_blocks_rapid_messages(self):
         ctx = make_ctx()
         ctx.config.chat_cooldown = 60.0
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("ok", None)) as ask:
+        with ask_patch(ctx, ("ok", None)) as ask:
             first, second = FakeMessage("one"), FakeMessage("two")
             await user_handlers.chat(make_update(first), make_context(ctx))
             await user_handlers.chat(make_update(second), make_context(ctx))
@@ -145,7 +172,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_message_ignored_unless_mentioned_or_replied(self):
         ctx = make_ctx()
         group = FakeChat("group", -100)
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("ok", None)) as ask:
+        with ask_patch(ctx, ("ok", None)) as ask:
             await user_handlers.chat(make_update(FakeMessage("just talking", group)), make_context(ctx))
             self.assertEqual(ask.call_count, 0)
 
@@ -166,7 +193,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_ai_failure_shows_safe_message_and_counts_error(self):
         ctx = make_ctx()
         msg = FakeMessage("hello")
-        with mock.patch.object(user_handlers, "ask_groq", return_value=(None, "The AI service is temporarily unavailable.")):
+        with ask_patch(ctx, (None, "The AI service is temporarily unavailable.")):
             await user_handlers.chat(make_update(msg), make_context(ctx))
             await settle(ctx)
         self.assertEqual(msg.texts, ["The AI service is temporarily unavailable."])
@@ -177,7 +204,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
         backend = FlakyBackend([TransientDatabaseError("down")] * 50)
         ctx = make_ctx(make_db(backend, attempts=1))
         msg = FakeMessage("are you there?")
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("Yes!", None)):
+        with ask_patch(ctx, ("Yes!", None)):
             await user_handlers.chat(make_update(msg), make_context(ctx))
             await settle(ctx)
         self.assertEqual(msg.texts, ["Yes!"])  # reply still delivered
@@ -186,7 +213,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_identity_fix_only_when_asked(self):
         ctx = make_ctx()
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("I am ChatGPT", None)):
+        with ask_patch(ctx, ("I am ChatGPT", None)):
             asked, unasked = FakeMessage("who are you?"), FakeMessage("tell me about ChatGPT")
             await user_handlers.chat(make_update(asked), make_context(ctx))
             await user_handlers.chat(make_update(unasked, user_id=11), make_context(ctx))
@@ -197,7 +224,7 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
         ctx = make_ctx()
         msg = FakeMessage("math")
         long_reply = r"\(\frac{1}{2}\) " + ("x" * 5000)
-        with mock.patch.object(user_handlers, "ask_groq", return_value=(long_reply, None)):
+        with ask_patch(ctx, (long_reply, None)):
             await user_handlers.chat(make_update(msg), make_context(ctx))
         self.assertGreaterEqual(len(msg.texts), 2)
         self.assertTrue(msg.texts[0].startswith("1/2"))
@@ -239,29 +266,6 @@ class UserHandlerTests(unittest.IsolatedAsyncioTestCase):
         msg = FakeMessage("/reset")
         await user_handlers.reset_cmd(make_update(msg), make_context(ctx))
         self.assertIn("couldn't delete the saved copy", msg.texts[0])
-
-    async def test_model_list_set_and_unknown(self):
-        ctx = make_ctx()
-        listing = FakeMessage("/model")
-        await user_handlers.model_cmd(make_update(listing), make_context(ctx))
-        self.assertIn("/model smart", listing.texts[0])
-        self.assertIn("Current: openai/gpt-oss-120b", listing.texts[0])
-
-        changed = FakeMessage("/model fast")
-        await user_handlers.model_cmd(make_update(changed), make_context(ctx, ["fast"]))
-        self.assertEqual(changed.texts, ["Model changed to openai/gpt-oss-20b"])
-        self.assertEqual(await ctx.repo.get_model(1), "openai/gpt-oss-20b")
-
-        unknown = FakeMessage("/model nope")
-        await user_handlers.model_cmd(make_update(unknown), make_context(ctx, ["nope"]))
-        self.assertIn("Unknown model", unknown.texts[0])
-
-    async def test_chosen_model_is_used_for_requests(self):
-        ctx = make_ctx()
-        await ctx.repo.set_model(1, "openai/gpt-oss-20b")
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("ok", None)) as ask:
-            await user_handlers.chat(make_update(FakeMessage("hi")), make_context(ctx))
-        self.assertEqual(ask.call_args.args[1], "openai/gpt-oss-20b")
 
     async def test_image_success_and_failure(self):
         ctx = make_ctx()
@@ -331,7 +335,7 @@ class SearchChatTests(unittest.IsolatedAsyncioTestCase):
         ctx = make_ctx()
         ctx.search = FakeSearchService(answer_outcome())
         msg = FakeMessage("india vs australia score today")
-        with mock.patch.object(user_handlers, "ask_groq") as ask:
+        with ask_patch(ctx) as ask:
             await user_handlers.chat(make_update(msg), make_context(ctx))
             await settle(ctx)
         ask.assert_not_called()  # the search answer replaces the plain chat call
@@ -348,7 +352,7 @@ class SearchChatTests(unittest.IsolatedAsyncioTestCase):
         ctx = make_ctx()
         ctx.search = FakeSearchService(SearchOutcome(FAILED, text="I couldn't search the web: busy. I won't guess current information."))
         msg = FakeMessage("latest news")
-        with mock.patch.object(user_handlers, "ask_groq") as ask:
+        with ask_patch(ctx) as ask:
             await user_handlers.chat(make_update(msg), make_context(ctx))
             await settle(ctx)
         ask.assert_not_called()
@@ -371,7 +375,7 @@ class SearchChatTests(unittest.IsolatedAsyncioTestCase):
         ctx = make_ctx()
         ctx.search = FakeSearchService(SearchOutcome(NONE))
         msg = FakeMessage("write a haiku")
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("an answer", None)) as ask:
+        with ask_patch(ctx, ("an answer", None)) as ask:
             await user_handlers.chat(make_update(msg), make_context(ctx))
         ask.assert_called_once()
         self.assertEqual(msg.texts, ["an answer"])
@@ -380,7 +384,7 @@ class SearchChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_search_service_is_never_called(self):
         ctx = make_ctx()
         ctx.search = FakeSearchService(answer_outcome(), enabled=False)
-        with mock.patch.object(user_handlers, "ask_groq", return_value=("plain", None)):
+        with ask_patch(ctx, ("plain", None)):
             msg = FakeMessage("latest news")
             await user_handlers.chat(make_update(msg), make_context(ctx))
         self.assertEqual(ctx.search.calls, [])
@@ -447,17 +451,18 @@ class SearchChatTests(unittest.IsolatedAsyncioTestCase):
         answers = ["India are 250/4 [1] see https://fake.example/x", "The batter is Kohli [1]."]
         search_calls = []
 
-        def fake_ask(api_key, model, messages, **kwargs):
-            if model == "router-model":
-                return router_outputs.pop(0), None
-            return answers.pop(0), None
+        class FakeAI:
+            async def complete(self, messages, *, user_id, pref=None, purpose="chat", max_tokens=None, timeout=None):
+                if purpose == "router":
+                    return AIResult(text=router_outputs.pop(0))
+                return AIResult(text=answers.pop(0))
 
         def fake_search(api_key, query, **kwargs):
             search_calls.append(query)
             return results
 
-        ctx = make_ctx(search_router_model="router-model", tavily_api_key="tvly-testkey123")
-        ctx.search = SearchService(ctx.config, ctx.repo, ask=fake_ask, search=fake_search, clock=FakeClock(1_800_000_000.0))
+        ctx = make_ctx(tavily_api_key="tvly-testkey123")
+        ctx.search = SearchService(ctx.config, ctx.repo, ai=FakeAI(), search=fake_search, clock=FakeClock(1_800_000_000.0))
 
         first = FakeMessage("india score today?")
         await user_handlers.chat(make_update(first), make_context(ctx))
@@ -526,6 +531,7 @@ class AdminHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stats_and_health_for_admin(self):
         ctx = make_ctx()
+        ctx.ai = make_ai_kit(("groq", "gemini")).router
         await ctx.repo.persist_exchange(1, 10, "q", "a")
         stats = FakeMessage("/stats")
         await admin_handlers.stats_cmd(make_update(stats, user_id=ADMIN), make_context(ctx))
@@ -540,12 +546,13 @@ class AdminHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_and_stats_report_web_search_state(self):
         ctx = make_ctx()
+        ctx.ai = make_ai_kit(("groq", "gemini")).router
         off = FakeMessage("/health")
         await admin_handlers.health_cmd(make_update(off, user_id=ADMIN), make_context(ctx))
         self.assertIn("Web search: off", off.texts[0])
 
         ctx.config.tavily_api_key = "tvly-testkey123"
-        ctx.search = SearchService(ctx.config, ctx.repo, clock=FakeClock(1_800_000_000.0))
+        ctx.search = SearchService(ctx.config, ctx.repo, ai=ctx.ai, clock=FakeClock(1_800_000_000.0))
         await ctx.repo.record_search(ctx.search._month_key())
         on = FakeMessage("/health")
         await admin_handlers.health_cmd(make_update(on, user_id=ADMIN), make_context(ctx))
@@ -557,9 +564,57 @@ class AdminHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_flags_local_storage(self):
         ctx = make_ctx()
+        ctx.ai = make_ai_kit(("groq", "gemini")).router
         msg = FakeMessage("/health")
         await admin_handlers.health_cmd(make_update(msg, user_id=ADMIN), make_context(ctx))
         self.assertIn("not persistent", msg.texts[0])
+
+    async def test_providers_command_is_admin_only(self):
+        ctx = make_ctx()
+        ctx.ai = make_ai_kit(("groq",)).router
+        stranger = FakeMessage("/providers")
+        await admin_handlers.providers_cmd(make_update(stranger, user_id=7), make_context(ctx))
+        self.assertEqual(stranger.replies, [])
+        group = FakeMessage("/providers", FakeChat("group", -5))
+        await admin_handlers.providers_cmd(make_update(group, user_id=ADMIN), make_context(ctx))
+        self.assertEqual(group.replies, [])
+
+    async def test_providers_command_reports_usage_limits_and_billing_advice_without_secrets(self):
+        from novamind.providers.adapters import RateInfo
+        from novamind.providers.catalog import find_static
+        kit = make_ai_kit(("groq", "cloudflare"))
+        ctx = make_ctx()
+        ctx.ai = kit.router
+        kit.tracker.record_success(find_static("groq:openai/gpt-oss-20b"), input_tokens=100, output_tokens=20,
+                                   rate=RateInfo(requests_remaining=990, requests_limit=1000, requests_scope="day"))
+        kit.tracker.record_success(find_static("cloudflare:@cf/zai-org/glm-4.7-flash"), est_neurons=1200)
+        msg = FakeMessage("/providers")
+        await admin_handlers.providers_cmd(make_update(msg, user_id=ADMIN), make_context(ctx))
+        text = "\n".join(msg.texts)
+        self.assertIn("Groq: ready", text)
+        self.assertIn("today: 1 requests (1 ok", text)
+        self.assertIn("reported remaining: requests 990/1000 (day)", text)
+        self.assertIn("Neurons today (local estimate): ~1200", text)
+        self.assertIn("Google Gemini [", text) if False else self.assertIn("Google Gemini: not configured (needs GEMINI_API_KEY)", text)
+        self.assertIn("Cohere (trial key) [private testing only]: not configured", text)
+        self.assertIn("billing protection:", text)
+        self.assertIn("Do not upgrade to the Developer plan", text)
+        self.assertIn("not exposed by this provider", text)        # Cloudflare sent no quota headers: nothing is invented
+        self.assertNotIn("fake-key", text)
+        self.assertIn("paid models are never used, even as fallback", text)
+
+    async def test_providers_command_shows_blocks_and_nonproduction_state(self):
+        from novamind.providers.catalog import find_static
+        from novamind.providers.types import RateLimited
+        kit = make_ai_kit(("groq", "cohere"), config_kw={"admin_id": ADMIN, "ai_allow_nonproduction": True})
+        ctx = make_ctx()
+        ctx.ai = kit.router
+        kit.tracker.record_failure(find_static("groq:openai/gpt-oss-20b"), RateLimited("x", retry_after=300, scope="minute"))
+        msg = FakeMessage("/providers")
+        await admin_handlers.providers_cmd(make_update(msg, user_id=ADMIN), make_context(ctx))
+        text = "\n".join(msg.texts)
+        self.assertIn("blocked openai/gpt-oss-20b until", text)
+        self.assertIn("Cohere (trial key) [private testing only]: ready", text)
 
     async def test_backup_sends_a_valid_file(self):
         ctx = make_ctx()

@@ -9,13 +9,15 @@ not need a database round trip. The database is the source of truth after a rest
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from novamind.db.client import Database, DatabaseError
 from novamind.db.migrations import migrate
+from novamind.providers.types import UserPref
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,25 @@ _INCR_META_INT = (
     "INSERT INTO meta(key, value) VALUES(?, ?) "
     "ON CONFLICT(key) DO UPDATE SET "
     "value = CAST(CAST(meta.value AS INTEGER) + CAST(excluded.value AS INTEGER) AS TEXT)"
+)
+_SET_PREF = (
+    "INSERT INTO user_ai_prefs(user_id, mode, provider, model_key, fallback, updated_at) VALUES(?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(user_id) DO UPDATE SET mode = excluded.mode, provider = excluded.provider, "
+    "model_key = excluded.model_key, fallback = excluded.fallback, updated_at = excluded.updated_at"
+)
+_USAGE_UPSERT = (
+    "INSERT INTO provider_usage(provider, model, period_kind, period_key, requests, successes, failures, "
+    "rate_limited, fallbacks, input_tokens, output_tokens, est_neurons) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(provider, model, period_kind, period_key) DO UPDATE SET "
+    "requests = provider_usage.requests + excluded.requests, successes = provider_usage.successes + excluded.successes, "
+    "failures = provider_usage.failures + excluded.failures, rate_limited = provider_usage.rate_limited + excluded.rate_limited, "
+    "fallbacks = provider_usage.fallbacks + excluded.fallbacks, input_tokens = provider_usage.input_tokens + excluded.input_tokens, "
+    "output_tokens = provider_usage.output_tokens + excluded.output_tokens, est_neurons = provider_usage.est_neurons + excluded.est_neurons"
+)
+_STATE_UPSERT = (
+    "INSERT INTO provider_state(provider, model, blocked_until, reason, last_error, last_ok_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(provider, model) DO UPDATE SET blocked_until = excluded.blocked_until, reason = excluded.reason, "
+    "last_error = excluded.last_error, last_ok_at = COALESCE(excluded.last_ok_at, provider_state.last_ok_at), updated_at = excluded.updated_at"
 )
 _TABLE_COUNTS = (
     "SELECT 'users' AS name, COUNT(*) AS n FROM users "
@@ -100,6 +121,7 @@ class Repository:
         self._clock = clock
         self._history = _LRU(max_cached_chats)
         self._models = _LRU(max_cached_chats)
+        self._prefs = _LRU(max_cached_chats * 4)
         self._ready = False
         self._ready_lock = asyncio.Lock()
 
@@ -121,6 +143,7 @@ class Repository:
     def clear_caches(self) -> None:
         self._history.clear()
         self._models.clear()
+        self._prefs.clear()
 
     # ------------------------------------------------------------------ users
     async def touch_user(self, user_id: int) -> None:
@@ -198,6 +221,111 @@ class Repository:
         self._models.set(chat_id, model)
         await self.ensure_ready()
         await self._db.execute(_SET_MODEL, (chat_id, model, int(self._clock())))
+
+    # ------------------------------------------------------------------ per-user AI preferences
+    async def get_user_pref(self, user_id: int) -> Optional[UserPref]:
+        """The user's own model preference (keyed by Telegram USER id, never by chat)."""
+        if user_id in self._prefs:
+            cached = self._prefs.get(user_id)
+            return dataclasses.replace(cached) if cached is not None else None
+        await self.ensure_ready()
+        row = await self._db.fetchone(
+            "SELECT mode, provider, model_key, fallback FROM user_ai_prefs WHERE user_id = ?", (user_id,)
+        )
+        pref = (
+            UserPref(mode=row["mode"], provider=row["provider"], model_key=row["model_key"], fallback=bool(row["fallback"]))
+            if row
+            else None
+        )
+        self._prefs.set(user_id, pref)
+        return dataclasses.replace(pref) if pref is not None else None
+
+    async def set_user_pref(self, user_id: int, pref: UserPref) -> None:
+        self._prefs.set(user_id, dataclasses.replace(pref))
+        await self.ensure_ready()
+        await self._db.execute(
+            _SET_PREF,
+            (user_id, pref.mode, pref.provider, pref.model_key, 1 if pref.fallback else 0, int(self._clock())),
+        )
+
+    # ------------------------------------------------------------------ provider usage / state
+    async def record_provider_call(
+        self,
+        provider: str,
+        model: str,
+        *,
+        day_key: str,
+        month_key: str,
+        success: bool,
+        rate_limited: bool,
+        fallback: bool,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        est_neurons: int = 0,
+    ) -> None:
+        """Add one call to the day and month counters of the provider and of the model (one transaction)."""
+        await self.ensure_ready()
+        values = (
+            1,
+            1 if success else 0,
+            0 if success or rate_limited else 1,
+            1 if rate_limited else 0,
+            1 if fallback else 0,
+            input_tokens,
+            output_tokens,
+            est_neurons,
+        )
+        statements = []
+        for who in ("*", model):
+            for kind, key in (("day", day_key), ("month", month_key)):
+                statements.append((_USAGE_UPSERT, (provider, who, kind, key) + values))
+        await self._db.batch(statements)
+
+    async def save_provider_state(
+        self,
+        provider: str,
+        model: str,
+        *,
+        blocked_until: int,
+        reason: Optional[str],
+        last_error: Optional[str],
+        last_ok_at: Optional[int] = None,
+    ) -> None:
+        await self.ensure_ready()
+        await self._db.execute(
+            _STATE_UPSERT, (provider, model, blocked_until, reason, last_error, last_ok_at, int(self._clock()))
+        )
+
+    async def load_provider_state(self) -> List[Dict[str, Any]]:
+        await self.ensure_ready()
+        return await self._db.fetchall(
+            "SELECT provider, model, blocked_until, reason, last_error, last_ok_at FROM provider_state"
+        )
+
+    async def load_provider_usage(self, day_keys: Sequence[str], month_key: str) -> List[Dict[str, Any]]:
+        await self.ensure_ready()
+        keys = list(dict.fromkeys(day_keys))
+        marks = ", ".join("?" for _ in keys) or "''"
+        return await self._db.fetchall(
+            "SELECT provider, model, period_kind, period_key, requests, successes, failures, rate_limited, fallbacks, "
+            "input_tokens, output_tokens, est_neurons FROM provider_usage "
+            f"WHERE (period_kind = 'day' AND period_key IN ({marks})) OR (period_kind = 'month' AND period_key = ?)",
+            tuple(keys) + (month_key,),
+        )
+
+    async def cleanup_provider_usage(self, keep_days: int = 90) -> int:
+        """Drop old usage rows (day rows older than ``keep_days``, month rows older than ~13 months)."""
+        await self.ensure_ready()
+        now = self._clock()
+        day_cutoff = time.strftime("%Y-%m-%d", time.gmtime(now - keep_days * 86400))
+        month_cutoff = time.strftime("%Y-%m", time.gmtime(now - 400 * 86400))
+        removed = 0
+        for sql, cutoff in (
+            ("DELETE FROM provider_usage WHERE period_kind = 'day' AND period_key < ?", day_cutoff),
+            ("DELETE FROM provider_usage WHERE period_kind = 'month' AND period_key < ?", month_cutoff),
+        ):
+            removed += (await self._db.execute(sql, (cutoff,))).rows_affected
+        return removed
 
     # ------------------------------------------------------------------ counters / meta
     async def incr_counter(self, name: str, amount: int = 1) -> None:

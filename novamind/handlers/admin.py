@@ -23,7 +23,9 @@ from novamind.db.backup import BackupError, create_backup_file, restore_backup
 from novamind.db.client import DatabaseError
 from novamind.db.migrations import LATEST_VERSION
 from novamind.handlers import AppContext, get_ctx
+from novamind.ai.text import split_message
 from novamind.logging_setup import redact
+from novamind.providers.catalog import PROVIDERS
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +88,13 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ]
     except DatabaseError as exc:
         lines.append(f"Totals unavailable: database error ({type(exc).__name__})")
+    if ctx.ai is not None and ctx.ai.adapters:
+        today = [ctx.ai.tracker.usage(name, "day") for name in ctx.ai.adapters]
+        lines.append(
+            f"AI requests today: {sum(c.requests for c in today)} "
+            f"(failed {sum(c.failures for c in today)}, rate-limited {sum(c.rate_limited for c in today)}, "
+            f"answered as fallback {sum(c.fallbacks for c in today)})"
+        )
     lines.append(f"Chats in RAM cache: {ctx.repo.cached_chats}")
     health = ctx.db.health()
     lines.append(f"Storage: {health.backend} ({'ok' if health.ok else 'DEGRADED'})")
@@ -119,6 +128,11 @@ async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     interval = config.backup_interval_hours
     lines.append("Auto backup: " + (f"every {interval:g}h" if interval > 0 else "disabled"))
     lines.append(f"Groq key: {'configured' if config.groq_api_key else 'MISSING'}")
+    if ctx.ai is not None:
+        names = ", ".join(ctx.ai.provider_names()) or "none"
+        usable = [m for m in ctx.ai.numbered_models(config.admin_id) if ctx.ai.tracker.status(m).ok]
+        lines.append(f"AI providers: {names}; {len(usable)} models ready now (/providers for details)")
+        lines.append(f"Non-production providers: {'ON for admin only' if config.ai_allow_nonproduction else 'off'}")
     search = ctx.search
     if search is not None and search.enabled:
         used = await search.credits_used()
@@ -134,6 +148,66 @@ async def health_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     lines.append(f"Default model: {config.groq_model}")
     await msg.reply_text("\n".join(lines))
 
+
+
+# --------------------------------------------------------------------------- /providers
+def _hhmm(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%H:%M UTC")
+
+
+@admin_only
+async def providers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Per-provider status, usage, local caps and provider-reported quota. Never shows keys."""
+    ctx = get_ctx(context)
+    msg = update.effective_message
+    router = ctx.ai
+    if router is None:
+        await msg.reply_text("The AI router isn't available.")
+        return
+    tracker, policy = router.tracker, router.policy  # the tracker's own clock is used everywhere
+    lines = ["Free AI providers (usage is counted by this bot; 'reported' values come from the provider)", ""]
+    for name, info in PROVIDERS.items():
+        tag = " [private testing only]" if info.kind == "nonproduction" else ""
+        if name not in router.adapters:
+            lines.append(f"- {info.label}{tag}: not configured (needs {', '.join(info.env_keys)})")
+            continue
+        blocked = policy.provider_block_reason(name, ctx.config.admin_id)
+        state = tracker.provider_status(name)
+        head = "ready" if state.ok and not blocked else f"blocked until {_hhmm(state.until)} ({state.reason})" if not state.ok else f"disabled ({blocked})"
+        lines.append(f"- {info.label}{tag}: {head}")
+        day, month = tracker.usage(name, "day"), tracker.usage(name, "month")
+        lines.append(f"    today: {day.requests} requests ({day.successes} ok, {day.failures} failed, {day.rate_limited} rate-limited, {day.fallbacks} as fallback), {day.tokens} tokens")
+        lines.append(f"    this month: {month.requests} requests ({month.successes} ok, {month.rate_limited} rate-limited)")
+        lim = tracker.limits_for(name)
+        caps = [f"{label} {value}" for label, value in (("req/min", lim.rpm), ("req/day", lim.rpd), ("req/month", lim.rpmonth), ("tokens/min", lim.tpm), ("tokens/day", lim.tpd), ("Neurons/day", lim.neurons_per_day)) if value]
+        lines.append(f"    local caps: {', '.join(caps) + f' ({lim.scope}-level)' if caps else 'none (limits not published by the provider)'}")
+        if lim.neurons_per_day:
+            lines.append(f"    Neurons today (local estimate): ~{day.est_neurons}")
+        reported = tracker.reported(name)
+        if reported is not None:
+            rate = reported[1]
+            parts = []
+            if rate.requests_remaining is not None:
+                parts.append(f"requests {rate.requests_remaining}" + (f"/{rate.requests_limit}" if rate.requests_limit else "") + f" ({rate.requests_scope or 'window unknown'})")
+            if rate.tokens_remaining is not None:
+                parts.append(f"tokens {rate.tokens_remaining}" + (f"/{rate.tokens_limit}" if rate.tokens_limit else "") + f" ({rate.tokens_scope or 'window unknown'})")
+            lines.append(f"    reported remaining: {'; '.join(parts)}")
+        else:
+            lines.append("    reported remaining: not exposed by this provider")
+        for model, block in tracker.active_blocks(name):
+            where = "provider" if model == "*" else model
+            lines.append(f"    blocked {where} until {_hhmm(block.until)}: {block.reason}")
+        if name in tracker.last_error:
+            lines.append(f"    last error: {redact(tracker.last_error[name])}")
+        lines.append(f"    billing protection: {info.billing_advisory}")
+    for note in router.advisories:
+        lines.append(f"! {note}")
+    if router.extra_rejected:
+        lines.append(f"! {len(router.extra_rejected)} AI_EXTRA_MODELS entries were rejected (see logs)")
+    lines.append("")
+    lines.append("Free-only: only verified free models are called; paid models are never used, even as fallback. Account-level billing settings are still YOUR responsibility.")
+    for chunk in split_message("\n".join(lines)):
+        await msg.reply_text(chunk)
 
 # --------------------------------------------------------------------------- /backup
 @admin_only
@@ -259,6 +333,7 @@ async def restore_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 def register_admin_handlers(application: Any) -> None:
     application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(CommandHandler("health", health_cmd))
+    application.add_handler(CommandHandler("providers", providers_cmd))
     application.add_handler(CommandHandler("backup", backup_cmd))
     application.add_handler(CommandHandler("restore", restore_cmd))
     application.add_handler(CallbackQueryHandler(restore_callback, pattern=r"^restore:"))

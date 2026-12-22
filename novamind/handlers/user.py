@@ -10,10 +10,11 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import CommandHandler, ContextTypes, MessageHandler, filters
 
-from novamind.ai.groq import MODELS, SYSTEM_PROMPT, ask_groq, fetch_image
+from novamind.ai.groq import SYSTEM_PROMPT, fetch_image
 from novamind.ai.text import IDENTITY_Q, clean_latex, fix_identity, split_message
 from novamind.db.client import DatabaseError
 from novamind.handlers import AppContext, get_ctx
+from novamind.providers.types import AIResult, UserPref
 from novamind.search.service import ANSWER, FAILED, SearchOutcome
 
 try:  # python-telegram-bot >= 20.8
@@ -29,7 +30,9 @@ HELP_TEXT = (
     "/search <question> - search the live web (I also do this automatically for news, scores, "
     "weather, prices and other current topics)\n"
     "/reset - clear my memory of this chat\n"
-    "/model - see or change the AI model\n"
+    "/model - see or change the AI model (try /model smart)\n"
+    "/model fallback on|off|status - switch to another free model when yours is temporarily unavailable\n"
+    "/models - list the free AI models available right now\n"
     "/help - show this message\n\n"
     "Just send any message to chat with me. "
     "In groups, mention me or reply to my message."
@@ -89,13 +92,13 @@ async def _history(ctx: AppContext, chat_id: int) -> List[dict]:
         return []
 
 
-async def _model_for(ctx: AppContext, chat_id: int) -> str:
+async def _pref(ctx: AppContext, user_id: int) -> UserPref:
+    """The user's own model preference (per Telegram user id). Falls back to the default on DB trouble."""
     try:
-        chosen = await ctx.repo.get_model(chat_id)
+        return await ctx.repo.get_user_pref(user_id) or UserPref()
     except DatabaseError as exc:
-        logger.warning("Model setting unavailable (%s); using the default.", type(exc).__name__)
-        chosen = None
-    return chosen or ctx.config.groq_model
+        logger.warning("Model preference unavailable (%s); using the default.", type(exc).__name__)
+        return UserPref()
 
 
 # --------------------------------------------------------------------------- commands
@@ -132,34 +135,6 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     await msg.reply_text("Memory cleared. Fresh start!")
-
-
-async def model_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    ctx = get_ctx(context)
-    msg = update.effective_message
-    chat = update.effective_chat
-    if msg is None or chat is None:
-        return
-    current = await _model_for(ctx, chat.id)
-    if not context.args:
-        lines = ["Available models:"]
-        lines += [f"/model {key} - {value}" for key, value in MODELS.items()]
-        lines.append(f"\nCurrent: {current}")
-        await msg.reply_text("\n".join(lines))
-        return
-    key = context.args[0].lower()
-    if key not in MODELS:
-        await msg.reply_text("Unknown model. Send /model to see the list.")
-        return
-    try:
-        await ctx.repo.set_model(chat.id, MODELS[key])
-    except DatabaseError as exc:
-        logger.warning("Could not save the model choice (%s)", type(exc).__name__)
-        await msg.reply_text(
-            f"Model changed to {MODELS[key]} for now, but I couldn't save the choice permanently."
-        )
-        return
-    await msg.reply_text(f"Model changed to {MODELS[key]}")
 
 
 # --------------------------------------------------------------------------- chat
@@ -241,21 +216,24 @@ async def _respond(update: Update, context: Any, text: str, *, force_search: boo
         return
 
     history = await _history(ctx, chat_id)
-    model = await _model_for(ctx, chat_id)
+    pref = await _pref(ctx, user_id)
 
     outcome = None
-    reply = error = None
+    ai: AIResult = AIResult()
     stop = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(msg.chat, ChatAction.TYPING, stop))
     try:
         if ctx.search is not None and ctx.search.enabled:
             outcome = await ctx.search.handle(
-                text, history, user_id=user_id, chat_id=chat_id, model=model, force=force_search
+                text, history, user_id=user_id, chat_id=chat_id, pref=pref, force=force_search
             )
         if outcome is None or outcome.kind not in (ANSWER, FAILED):
             messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
             messages.append({"role": "user", "content": text})
-            reply, error = await asyncio.to_thread(ask_groq, config.groq_api_key, model, messages)
+            if ctx.ai is None:
+                ai = AIResult(error="No AI provider is configured.")
+            else:
+                ai = await ctx.ai.complete(messages, user_id=user_id, pref=pref)
     finally:
         stop.set()
         await typing_task
@@ -268,25 +246,31 @@ async def _respond(update: Update, context: Any, text: str, *, force_search: boo
         return
 
     searched = outcome is not None and outcome.kind == ANSWER
+    notice = ""
     if searched:
         reply = outcome.text
-    elif error or reply is None:
+        notice = outcome.notice
+    elif ai.text is None:
         ctx.spawn(_bump(ctx, "errors"), "count-error")
-        await msg.reply_text(error or "Something went wrong. Please try again.")
+        await msg.reply_text(ai.error or "Something went wrong. Please try again.")
         return
+    else:
+        reply = ai.text
+        notice = ai.notice or ""
 
     # Remember the exchange: RAM now, database in the background (never delays the reply).
     ctx.repo.remember_exchange(chat_id, text, reply)
     ctx.spawn(_persist_exchange(ctx, chat_id, user_id, text, reply), "persist-exchange")
 
+    suffix = f"\n\n{notice}" if notice else ""
     if searched:
         # No identity rewriting here: search answers may legitimately mention other companies.
-        await send_long_message(msg, clean_latex(reply))
+        await send_long_message(msg, clean_latex(reply) + suffix)
         await send_sources(msg, outcome)
         return
     if IDENTITY_Q.search(text):
         reply = fix_identity(reply)
-    await send_long_message(msg, clean_latex(reply))
+    await send_long_message(msg, clean_latex(reply) + suffix)
 
 
 async def generate_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -339,7 +323,6 @@ def register_user_handlers(application: Any) -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("reset", reset_cmd))
-    application.add_handler(CommandHandler("model", model_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
     application.add_handler(CommandHandler(["image", "imagine"], generate_image))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))

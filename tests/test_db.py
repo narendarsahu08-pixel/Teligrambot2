@@ -30,7 +30,7 @@ class MigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await migrate(db), LATEST_VERSION)
         self.assertEqual(await migrate(db), LATEST_VERSION)
         rows = await db.fetchall("SELECT version FROM schema_version")
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), LATEST_VERSION)
         tables = {r["name"] for r in await db.fetchall("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"users", "chat_settings", "messages", "counters", "meta", "schema_version"} <= tables)
 
@@ -236,6 +236,46 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DatabaseError):
             await restore_backup(repo._db, bad, MAX)
         self.assertEqual(await repo.table_counts(), before)  # rolled back, nothing lost
+
+    async def test_backup_from_v2_1_still_restores_and_rebuilds_user_prefs(self):
+        # A backup made by the previous release: schema v1, no user_ai_prefs table.
+        old = {
+            "format": "novamind-backup", "version": 1, "schema_version": 1, "created_at": 1,
+            "columns": {t: list(c) for t, c in TABLE_COLUMNS.items() if t != "user_ai_prefs"},
+            "tables": {
+                "users": [[10, 1, 1, 2]],
+                "chat_settings": [[10, "openai/gpt-oss-20b", 5], [-1001, "openai/gpt-oss-120b", 6], [20, None, 7]],
+                "messages": [[1, 10, "user", "hi", 1], [2, 10, "assistant", "yo", 1]],
+                "counters": [["messages", 1]],
+            },
+        }
+        data = gzip.compress(json.dumps(old).encode())
+        target = make_repo()
+        counts = await restore_backup(target._db, data, MAX)
+        self.assertEqual(counts["messages"], 2)
+        self.assertNotIn("user_ai_prefs", counts)
+        pref = await target.get_user_pref(10)
+        self.assertEqual((pref.mode, pref.provider, pref.model_key, pref.fallback), ("model", "groq", "groq:openai/gpt-oss-20b", True))
+        self.assertIsNone(await target.get_user_pref(-1001))  # group chats are not users
+        self.assertIsNone(await target.get_user_pref(20))      # empty model: nothing to migrate
+
+    async def test_new_backups_include_user_prefs_and_restore_them(self):
+        from novamind.providers.types import UserPref
+        repo = make_repo()
+        await repo.set_user_pref(7, UserPref(mode="auto", fallback=False))
+        data = await export_backup(repo._db)
+        self.assertEqual(json.loads(gzip.decompress(data))["schema_version"], LATEST_VERSION)
+        target = make_repo()
+        await restore_backup(target._db, data, MAX)
+        pref = await target.get_user_pref(7)
+        self.assertEqual((pref.mode, pref.fallback), ("auto", False))
+
+    async def test_backup_excludes_operational_provider_tables(self):
+        repo = make_repo()
+        await repo.record_provider_call("groq", "m", day_key="2026-11-11", month_key="2026-11", success=True, rate_limited=False, fallback=False)
+        payload = json.loads(gzip.decompress(await export_backup(repo._db)))
+        self.assertNotIn("provider_usage", payload["tables"])
+        self.assertNotIn("provider_state", payload["tables"])
 
     async def test_plain_json_backup_is_accepted(self):
         repo = await self._populated()

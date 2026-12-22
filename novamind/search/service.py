@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from novamind.ai.groq import ask_groq
 from novamind.config import Config
 from novamind.db.client import DatabaseError
 from novamind.logging_setup import redact
+from novamind.providers.types import UserPref
 from novamind.search import router
 from novamind.search.answer import build_answer_messages, build_sources, finalize_answer
 from novamind.search.router import Decision
@@ -62,6 +62,7 @@ class SearchOutcome:
     sources_plain: str = ""
     query: Optional[str] = None
     searched: bool = False  # True when a live Tavily call was made for this message
+    notice: str = ""        # shown when another model than the user's choice wrote the answer
 
 
 @dataclass
@@ -81,13 +82,13 @@ class SearchService:
         config: Config,
         repo: Any,
         *,
-        ask: Callable[..., Tuple[Optional[str], Optional[str]]] = ask_groq,
+        ai: Any,
         search: Callable[..., List[SearchResult]] = tavily_search,
         clock: Callable[[], float] = time.time,
     ):
         self._config = config
         self._repo = repo
-        self._ask = ask
+        self._ai = ai  # AIRouter: async complete(messages, user_id=..., pref=..., purpose=...)
         self._search = search
         self._clock = clock
         self._last: "OrderedDict[int, _LastSearch]" = OrderedDict()
@@ -132,11 +133,11 @@ class SearchService:
         *,
         user_id: int,
         chat_id: int,
-        model: str,
+        pref: Optional[UserPref] = None,
         force: bool = False,
     ) -> SearchOutcome:
         try:
-            return await self._handle(text, list(history), user_id, chat_id, model, force)
+            return await self._handle(text, list(history), user_id, chat_id, pref or UserPref(), force)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # the chat must never crash because of search
@@ -146,12 +147,12 @@ class SearchService:
 
     # ------------------------------------------------------------------ pipeline
     async def _handle(
-        self, text: str, history: List[Dict[str, str]], user_id: int, chat_id: int, model: str, force: bool
+        self, text: str, history: List[Dict[str, str]], user_id: int, chat_id: int, pref: UserPref, force: bool
     ) -> SearchOutcome:
         if not force and (router.is_trivial(text) or len(text) > router.MAX_ROUTED_CHARS):
             return SearchOutcome(NONE)
 
-        decision = await self._decide(text, history, chat_id, force)
+        decision = await self._decide(text, history, chat_id, user_id, force)
         if decision.action == "none":
             return SearchOutcome(NONE)
 
@@ -170,7 +171,8 @@ class SearchService:
 
         searched_dt = datetime.fromtimestamp(searched_at, tz=timezone.utc)
         messages = build_answer_messages(text, history, results, self._now(), searched_dt)
-        reply, error = await asyncio.to_thread(self._ask, self._config.groq_api_key, model, messages)
+        result = await self._ai.complete(messages, user_id=user_id, pref=pref, purpose="search_answer")
+        reply, error = result.text, result.error
 
         if error or not reply:
             logger.warning("Could not compose the search answer (model call failed)")
@@ -198,24 +200,21 @@ class SearchService:
             sources_plain=plain_src,
             query=query,
             searched=not reused,
+            notice=result.notice or "",
         )
 
     # ------------------------------------------------------------------ step 1: decide
-    async def _decide(self, text: str, history: List[Dict[str, str]], chat_id: int, force: bool) -> Decision:
+    async def _decide(self, text: str, history: List[Dict[str, str]], chat_id: int, user_id: int, force: bool) -> Decision:
         guess = router.fallback_decision(text)
         if force:
             return Decision("search", guess.query, guess.topic, guess.time_range, "force")
 
         messages = router.build_router_messages(text, history, self._last_info(chat_id), self._now())
         try:
-            raw, error = await asyncio.to_thread(
-                self._ask,
-                self._config.groq_api_key,
-                self._config.search_router_model,
-                messages,
-                timeout=20.0,
-                attempts=1,
+            result = await self._ai.complete(
+                messages, user_id=user_id, pref=UserPref(), purpose="router", max_tokens=200, timeout=20.0
             )
+            raw, error = result.text, result.error
         except Exception as exc:
             logger.warning("Search router call crashed (%s)", type(exc).__name__)
             raw, error = None, "crash"

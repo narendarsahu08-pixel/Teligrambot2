@@ -64,6 +64,57 @@ MIGRATIONS: Tuple[Migration, ...] = (
     ),
 )
 
+# Copies legacy per-chat model choices of PRIVATE chats (positive ids == Telegram user ids) into the
+# per-user table, pinned to Groq exactly as before. Reused when restoring a pre-v2 backup.
+LEGACY_PREFS_SQL = (
+    "INSERT OR IGNORE INTO user_ai_prefs(user_id, mode, provider, model_key, fallback, updated_at) "
+    "SELECT chat_id, 'model', 'groq', 'groq:' || model, 1, updated_at FROM chat_settings "
+    "WHERE chat_id > 0 AND model IS NOT NULL AND model <> ''"
+)
+
+MIGRATIONS = MIGRATIONS + (
+    Migration(
+        2,
+        "multi-provider AI: per-user preferences, provider usage and state",
+        (
+            """CREATE TABLE IF NOT EXISTS user_ai_prefs (
+                user_id INTEGER PRIMARY KEY,
+                mode TEXT NOT NULL CHECK (mode IN ('default', 'auto', 'provider', 'model')),
+                provider TEXT,
+                model_key TEXT,
+                fallback INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            )""",
+            LEGACY_PREFS_SQL,
+            """CREATE TABLE IF NOT EXISTS provider_usage (
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                period_kind TEXT NOT NULL CHECK (period_kind IN ('day', 'month')),
+                period_key TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                successes INTEGER NOT NULL DEFAULT 0,
+                failures INTEGER NOT NULL DEFAULT 0,
+                rate_limited INTEGER NOT NULL DEFAULT 0,
+                fallbacks INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                est_neurons INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (provider, model, period_kind, period_key)
+            )""",
+            """CREATE TABLE IF NOT EXISTS provider_state (
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                blocked_until INTEGER NOT NULL DEFAULT 0,
+                reason TEXT,
+                last_error TEXT,
+                last_ok_at INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (provider, model)
+            )""",
+        ),
+    ),
+)
+
 LATEST_VERSION = MIGRATIONS[-1].version
 
 _CREATE_VERSION_TABLE = """CREATE TABLE IF NOT EXISTS schema_version (

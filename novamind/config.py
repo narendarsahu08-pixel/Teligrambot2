@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Callable, List, Mapping, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 from urllib.parse import urlparse
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
@@ -59,6 +59,18 @@ class Config:
     search_monthly_budget: int = 900
     search_user_daily_limit: int = 20
     search_router_model: str = "openai/gpt-oss-20b"
+    # ---- multi-provider AI (free-only)
+    provider_credentials: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    ai_free_only: bool = True          # locked: paid models are not supported in this version
+    ai_allow_paid: bool = False        # locked: see AI_ALLOW_PAID handling in load_config
+    ai_allow_nonproduction: bool = False
+    ai_disabled_providers: List[str] = field(default_factory=list)
+    ai_extra_models: List[str] = field(default_factory=list)
+    ai_limit_overrides: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    ai_request_timeout: float = 30.0
+    ai_overall_timeout: float = 50.0
+    ai_max_attempts: int = 4
+    ai_default_max_tokens: int = 1024
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
 
@@ -73,11 +85,10 @@ class Config:
 
     def secrets(self) -> List[str]:
         """Values that must never appear in logs."""
-        return [
-            s
-            for s in (self.telegram_token, self.groq_api_key, self.turso_token, self.tavily_api_key)
-            if s
-        ]
+        values = [self.telegram_token, self.groq_api_key, self.turso_token, self.tavily_api_key]
+        for creds in self.provider_credentials.values():
+            values.extend(creds.values())
+        return list(dict.fromkeys(v for v in values if v))
 
 
 def _clean(env: Mapping[str, str], name: str) -> Optional[str]:
@@ -134,8 +145,6 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         errors.append("TELEGRAM_BOT_TOKEN is not set.")
 
     groq_key = _clean(env, "GROQ_API_KEY")
-    if not groq_key:
-        warnings.append("GROQ_API_KEY is not set: AI replies will not work.")
 
     model = _clean(env, "GROQ_MODEL") or DEFAULT_MODEL
 
@@ -186,6 +195,67 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
     retention = _number(env, "RETENTION_DAYS", 30, int, 0, warnings)
     port = _number(env, "PORT", 8080, int, 1, warnings)
 
+    # ---- multi-provider AI: credentials, safety flags, limits
+    from novamind.providers.catalog import PROVIDERS, STATIC_MODELS
+
+    if not any(m.provider == "groq" and m.model_id == model for m in STATIC_MODELS):
+        warnings.append(
+            f"GROQ_MODEL '{model}' is not in the verified free Groq catalog; default users will use automatic selection."
+        )
+
+    credentials: Dict[str, Dict[str, str]] = {}
+    for name, info in PROVIDERS.items():
+        found = {k: _clean(env, k) for k in info.env_keys}
+        present = {k: v for k, v in found.items() if v}
+        if len(present) == len(info.env_keys):
+            credentials[name] = present  # type: ignore[assignment]
+        elif present:
+            missing = ", ".join(k for k in info.env_keys if k not in present)
+            warnings.append(f"{info.label} is not enabled: {missing} is also required.")
+    if not credentials:
+        warnings.append("No AI provider key is set (for example GROQ_API_KEY): AI replies will not work.")
+
+    if not _flag(env, "AI_FREE_ONLY", True, warnings):
+        warnings.append("AI_FREE_ONLY=false is ignored: this version supports FREE models only.")
+    if _flag(env, "AI_ALLOW_PAID", False, warnings):
+        warnings.append("AI_ALLOW_PAID=true is ignored: this version never calls paid models.")
+    allow_nonprod = _flag(env, "AI_ALLOW_NONPRODUCTION", False, warnings)
+    if allow_nonprod:
+        if admin_id is None:
+            warnings.append("AI_ALLOW_NONPRODUCTION needs ADMIN_ID: Cohere/NVIDIA stay disabled.")
+        else:
+            warnings.append(
+                "AI_ALLOW_NONPRODUCTION=true: Cohere/NVIDIA are used for the ADMIN's private testing only, never for other users."
+            )
+
+    def _csv(name: str) -> List[str]:
+        return [item.strip() for item in (env.get(name) or "").split(",") if item.strip()]
+
+    disabled = [d.lower() for d in _csv("AI_DISABLED_PROVIDERS")]
+    for d in disabled:
+        if d not in PROVIDERS:
+            warnings.append(f"AI_DISABLED_PROVIDERS names an unknown provider: {d}")
+
+    overrides: Dict[str, Dict[str, int]] = {}
+    for name in PROVIDERS:
+        for suffix in ("RPM", "RPD", "RPMONTH", "TPD", "NEURONS"):
+            raw = _clean(env, f"AI_LIMIT_{name.upper()}_{suffix}")
+            if raw is None:
+                continue
+            try:
+                value = int(raw)
+                if value < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                warnings.append(f"AI_LIMIT_{name.upper()}_{suffix} must be a whole number >= 0; ignored.")
+                continue
+            overrides.setdefault(name, {})[suffix.lower()] = value
+
+    ai_timeout = _number(env, "AI_REQUEST_TIMEOUT", 30.0, float, 5.0, warnings)
+    ai_overall = _number(env, "AI_OVERALL_TIMEOUT", 50.0, float, 10.0, warnings)
+    ai_attempts = min(8, _number(env, "AI_MAX_ATTEMPTS", 4, int, 1, warnings))
+    ai_max_tokens = min(4096, _number(env, "AI_DEFAULT_MAX_TOKENS", 1024, int, 64, warnings))
+
     tavily_key = _clean(env, "TAVILY_API_KEY")
     search_enabled = _flag(env, "SEARCH_ENABLED", True, warnings)
     max_results = _number(env, "SEARCH_MAX_RESULTS", 5, int, 1, warnings)
@@ -218,6 +288,17 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         search_monthly_budget=budget,
         search_user_daily_limit=user_limit,
         search_router_model=_clean(env, "SEARCH_ROUTER_MODEL") or "openai/gpt-oss-20b",
+        provider_credentials=credentials,
+        ai_free_only=True,
+        ai_allow_paid=False,
+        ai_allow_nonproduction=allow_nonprod and admin_id is not None,
+        ai_disabled_providers=disabled,
+        ai_extra_models=_csv("AI_EXTRA_MODELS"),
+        ai_limit_overrides=overrides,
+        ai_request_timeout=ai_timeout,
+        ai_overall_timeout=ai_overall,
+        ai_max_attempts=ai_attempts,
+        ai_default_max_tokens=ai_max_tokens,
         warnings=warnings,
         errors=errors,
     )

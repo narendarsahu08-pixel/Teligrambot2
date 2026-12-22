@@ -19,6 +19,12 @@ _PATTERNS: List[Tuple["re.Pattern[str]", str]] = [
     (re.compile(r"gsk_[A-Za-z0-9]{10,}"), "[REDACTED_GROQ_KEY]"),
     # Tavily API keys
     (re.compile(r"tvly-[A-Za-z0-9_-]{8,}"), "[REDACTED_TAVILY_KEY]"),
+    # Google Gemini API keys
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED_GEMINI_KEY]"),
+    # OpenRouter / NVIDIA / FreeModel API keys
+    (re.compile(r"sk-or-v1-[A-Za-z0-9]{16,}"), "[REDACTED_OPENROUTER_KEY]"),
+    (re.compile(r"nvapi-[A-Za-z0-9_-]{10,}"), "[REDACTED_NVIDIA_KEY]"),
+    (re.compile(r"fm_[A-Za-z0-9_-]{10,}"), "[REDACTED_FREEMODEL_KEY]"),
     # Authorization headers
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     # JWT-style tokens (Turso auth tokens)

@@ -3,13 +3,12 @@ import json
 import unittest
 
 from novamind.config import Config
+from novamind.providers.types import AIResult, UserPref
 from novamind.db.client import TransientDatabaseError
 from novamind.search.service import ANSWER, FAILED, NONE, REUSE_TTL_SECONDS, CACHE_TTL_SECONDS, SearchService
 from novamind.search.tavily import SearchError, SearchResult
 from tests.helpers import FakeClock, FlakyBackend, make_db, make_repo
 
-ROUTER_MODEL = "router-model"
-ANSWER_MODEL = "answer-model"
 
 RESULTS = [
     SearchResult("Live score", "https://www.espn.com/match/1", "India 250/4 after 45 overs", "Tue, 11 Mar 2025 17:00:00 GMT", 0.9),
@@ -22,25 +21,27 @@ def route(action="search", query="india australia score", topic="news", time_ran
 
 
 class FakeAsk:
-    """Stands in for ask_groq: separate scripted queues for the router and the answer model."""
+    """Stands in for the AIRouter: separate scripted queues for the search router and the answer model."""
 
     def __init__(self, router=None, answers=None):
         self.router = list(router if router is not None else [route()])
         self.answers = list(answers if answers is not None else ["India are 250/4 [1]. They lead by 120 [2]."])
         self.calls = []
 
-    def __call__(self, api_key, model, messages, **kwargs):
-        self.calls.append((model, messages, kwargs))
-        queue = self.router if model == ROUTER_MODEL else self.answers
+    async def complete(self, messages, *, user_id, pref=None, purpose="chat", max_tokens=None, timeout=None):
+        kwargs = {k: v for k, v in (("max_tokens", max_tokens), ("timeout", timeout)) if v is not None}
+        self.calls.append((purpose, messages, kwargs))
+        queue = self.router if purpose == "router" else self.answers
         item = queue.pop(0) if len(queue) > 1 else queue[0]
         if isinstance(item, Exception):
             raise item
         if isinstance(item, tuple):
-            return item
-        return item, None
+            text, error = item
+            return AIResult(text=text, error=error)
+        return AIResult(text=item)
 
-    def calls_for(self, model):
-        return [c for c in self.calls if c[0] == model]
+    def calls_for(self, purpose):
+        return [c for c in self.calls if c[0] == purpose]
 
 
 class FakeSearch:
@@ -57,17 +58,16 @@ class FakeSearch:
 
 
 def make_service(ask=None, search=None, clock=None, repo=None, **config_kwargs):
-    config_kwargs.setdefault("search_router_model", ROUTER_MODEL)
     config = Config(groq_api_key="g", tavily_api_key="tvly-testkey123", **config_kwargs)
     clock = clock or FakeClock(1_800_000_000.0)
     repo = repo or make_repo()
     ask = ask or FakeAsk()
     search = search or FakeSearch()
-    return SearchService(config, repo, ask=ask, search=search, clock=clock), ask, search, repo, clock
+    return SearchService(config, repo, ai=ask, search=search, clock=clock), ask, search, repo, clock
 
 
 async def run(service, text="india vs australia score today", history=(), user_id=1, chat_id=1, force=False):
-    return await service.handle(text, history, user_id=user_id, chat_id=chat_id, model=ANSWER_MODEL, force=force)
+    return await service.handle(text, history, user_id=user_id, chat_id=chat_id, pref=UserPref(), force=force)
 
 
 class DecisionTests(unittest.IsolatedAsyncioTestCase):
@@ -83,8 +83,8 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         outcome = await run(service, "write a poem about autumn")
         self.assertEqual(outcome.kind, NONE)
         self.assertEqual(search.calls, [])
-        self.assertEqual(len(ask.calls_for(ROUTER_MODEL)), 1)
-        self.assertEqual(ask.calls_for(ROUTER_MODEL)[0][2], {"timeout": 20.0, "attempts": 1})
+        self.assertEqual(len(ask.calls_for("router")), 1)
+        self.assertEqual(ask.calls_for("router")[0][2], {"max_tokens": 200, "timeout": 20.0})
 
     async def test_router_failure_falls_back_to_keywords(self):
         for router_output in ("totally not json", (None, "AI down"), RuntimeError("boom")):
@@ -104,7 +104,7 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         service, ask, search, _, _ = make_service()
         outcome = await run(service, "capital of australia", force=True)
         self.assertEqual(outcome.kind, ANSWER)
-        self.assertEqual(ask.calls_for(ROUTER_MODEL), [])
+        self.assertEqual(ask.calls_for("router"), [])
         self.assertEqual(search.calls[0][1], "capital of australia")
 
     async def test_force_even_works_for_short_text(self):
@@ -126,8 +126,8 @@ class SuccessTests(unittest.IsolatedAsyncioTestCase):
         _, query, kwargs = search.calls[0]
         self.assertEqual(query, "india australia score")
         self.assertEqual((kwargs["topic"], kwargs["time_range"], kwargs["max_results"]), ("news", "day", 5))
-        model, messages, _ = ask.calls_for(ANSWER_MODEL)[0]
-        self.assertEqual(model, ANSWER_MODEL)
+        purpose, messages, _ = ask.calls_for("search_answer")[0]
+        self.assertEqual(purpose, "search_answer")
         self.assertIn("India 250/4 after 45 overs", messages[-1]["content"])
         self.assertEqual(messages[1]["content"], "earlier")  # conversation history is included
 
@@ -163,7 +163,7 @@ class FollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(search.calls), 1)  # no extra credit used
         self.assertIn("earlier search", outcome.sources_html)
         # the router was told about the previous search
-        router_prompt = ask.calls_for(ROUTER_MODEL)[1][1][1]["content"]
+        router_prompt = ask.calls_for("router")[1][1][1]["content"]
         self.assertIn("Previous web search (1 min ago)", router_prompt)
         self.assertIn("Live score; Match report", router_prompt)
 
@@ -206,7 +206,7 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         outcome = await run(service)
         self.assertEqual(outcome.kind, FAILED)
         self.assertIn("found nothing relevant", outcome.text)
-        self.assertEqual(ask.calls_for(ANSWER_MODEL), [])  # the model is never asked to improvise
+        self.assertEqual(ask.calls_for("search_answer"), [])  # the model is never asked to improvise
 
     async def test_provider_errors_are_explained_and_never_answered_from_memory(self):
         cases = [
@@ -220,7 +220,7 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.kind, FAILED)
             self.assertIn(error.user_message, outcome.text)
             self.assertIn("won't guess", outcome.text)
-            self.assertEqual(ask.calls_for(ANSWER_MODEL), [])
+            self.assertEqual(ask.calls_for("search_answer"), [])
             self.assertEqual(service.last_error, error.kind)
 
     async def test_failed_search_does_not_consume_budget(self):

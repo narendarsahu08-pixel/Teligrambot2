@@ -73,11 +73,25 @@ def clean_latex(text: str) -> str:
 
 
 def fix_identity(text: str) -> str:
-    """Safety net: the underlying model sometimes claims to be ChatGPT/OpenAI."""
+    """Safety net: the underlying model sometimes claims to be another assistant or vendor."""
     replacements = (
+        (
+            r"\b(?:made|created|built|developed|trained)\s+by\s+"
+            r"(?:OpenAI|Google|Anthropic|Mistral(?:\s+AI)?|Meta|DeepSeek|Alibaba|Cohere|NVIDIA|xAI|Z\.ai)\b",
+            "built by Naren",
+        ),
         (r"\bChatGPT\b", "NovaMind AI"),
         (r"\bGPT-4\b", "NovaMind AI"),
         (r"\bGPT\b", "NovaMind AI"),
+        (r"\bGemini\b", "NovaMind AI"),
+        (r"\bClaude\b", "NovaMind AI"),
+        (r"\bGrok\b", "NovaMind AI"),
+        (r"\bDeepSeek\b", "NovaMind AI"),
+        (r"\bMistral\b", "NovaMind AI"),
+        (r"\bLlama\b", "NovaMind AI"),
+        (r"\bQwen\b", "NovaMind AI"),
+        (r"\bCommand\s+(?:A\+?|R\+?)\b", "NovaMind AI"),
+        (r"\bNemotron\b", "NovaMind AI"),
         (r"\bOpenAI\b", "Naren"),
     )
     for pattern, replacement in replacements:

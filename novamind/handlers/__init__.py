@@ -7,6 +7,7 @@ import time
 from typing import Any, Coroutine, Dict, Optional, Set
 
 from novamind.config import Config
+from novamind.logging_setup import redact
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,8 @@ class AppContext:
         self.db: Any = None
         self.repo: Any = None
         self.search: Any = None  # SearchService, or None when web search is off
+        self.ai: Any = None      # AIRouter (multi-provider, free-only)
+        self.http: Any = None    # shared httpx.AsyncClient wrapper used by the AI providers
         self.started = time.time()
         self.last_used: Dict[Any, float] = {}
         self.tasks: Set["asyncio.Task[Any]"] = set()
@@ -39,7 +42,7 @@ class AppContext:
             return
         exc = task.exception()
         if exc is not None:
-            logger.warning("Background task '%s' failed: %s: %s", task.get_name(), type(exc).__name__, exc)
+            logger.warning("Background task '%s' failed: %s: %s", task.get_name(), type(exc).__name__, redact(str(exc)))
 
     def too_fast(self, user_id: int, key: str, seconds: float) -> bool:
         """Per-user cooldown. Returns True when the user must wait."""
